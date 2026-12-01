@@ -134,7 +134,7 @@ async fn main() {
 Key points:
 - `ctx.recv()` blocks until a message arrives. Returns `None` when the mailbox is closed (all senders dropped).
 - `ctx.send(dest, payload)` sends a message to another process. Returns `Err(SendError::ProcessDead(_))` if the target is gone.
-- `msg.from()` identifies the sender. `msg.payload()` is the `rmpv::Value`. `msg.timestamp()` is a Unix timestamp in milliseconds.
+- `msg.from()` identifies the sender. `msg.payload()` is the `rmpv::Value`; `msg.into_payload()` takes it by value without cloning.
 - You can also send from outside a process using `rt.send(pid, payload)`, which uses a synthetic sender PID of `<node_id.0>`.
 
 ---

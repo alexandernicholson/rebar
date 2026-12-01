@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use rebar_core::process::ProcessId;
 use uuid::Uuid;
@@ -42,12 +44,20 @@ pub struct NameConflict {
 ///
 /// Tombstoned tags cannot be re-added, preventing resurrection after merge.
 pub struct Registry {
-    entries: HashMap<String, Vec<RegistryEntry>>,
+    /// Live registrations by name. Each key is shared with `tag_names`.
+    entries: HashMap<Arc<str>, Vec<RegistryEntry>>,
+    /// Reverse index of `entries`: tag → the name(s) it is live under, so a
+    /// removed tag is reaped without scanning every name.
+    tag_names: HashMap<Uuid, TagNames>,
     /// Tombstoned tags. We keep the name the tag was removed under (when known)
     /// so a full-sync `Remove` can reap the live entry regardless of which name
     /// it currently lives under, and a monotonically increasing generation so
     /// stable tombstones can be expired (bounding growth).
     tombstones: HashMap<Uuid, Tombstone>,
+    /// The keys of `tombstones` in insertion order. Generations only grow, so
+    /// this is also generation order: the front is the oldest tombstone, and
+    /// cap eviction and expiry pop from it instead of scanning the map.
+    tombstone_order: VecDeque<Uuid>,
     /// Monotonic generation counter assigned to each new tombstone.
     tombstone_gen: u64,
     /// Hard cap on the number of tombstones retained. Oldest are evicted when
@@ -71,13 +81,35 @@ struct Tombstone {
     generation: u64,
 }
 
+/// The names a live tag is registered under.
+enum TagNames {
+    /// The normal case: a tag is created under exactly one name.
+    One(Arc<str>),
+    /// A peer re-added the tag under further names.
+    Many(Vec<Arc<str>>),
+}
+
+impl TagNames {
+    fn add(&mut self, name: Arc<str>) {
+        match self {
+            Self::One(first) => {
+                let first = Arc::clone(first);
+                *self = Self::Many(vec![first, name]);
+            }
+            Self::Many(names) => names.push(name),
+        }
+    }
+}
+
 impl Registry {
     /// Create a new empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            tag_names: HashMap::new(),
             tombstones: HashMap::new(),
+            tombstone_order: VecDeque::new(),
             tombstone_gen: 0,
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
             conflicts: Vec::new(),
@@ -92,59 +124,97 @@ impl Registry {
     /// Insert a tombstone for `tag` removed under `name`, enforcing the cap.
     fn tombstone(&mut self, tag: Uuid, name: &str) {
         let generation = self.next_gen();
-        match self.tombstones.get_mut(&tag) {
-            Some(existing) => {
+        match self.tombstones.entry(tag) {
+            Entry::Occupied(mut slot) => {
                 // Upgrade an empty (full-sync) name with a known one.
+                let existing = slot.get_mut();
                 if existing.name.is_empty() && !name.is_empty() {
                     existing.name = name.to_string();
                 }
             }
-            None => {
-                self.tombstones.insert(
-                    tag,
-                    Tombstone {
-                        name: name.to_string(),
-                        generation,
-                    },
-                );
+            Entry::Vacant(slot) => {
+                slot.insert(Tombstone {
+                    name: name.to_string(),
+                    generation,
+                });
+                self.tombstone_order.push_back(tag);
             }
         }
         self.enforce_tombstone_cap();
     }
 
-    /// Reap the live entry for `tag` regardless of which name it lives under.
-    /// Returns true if a live entry was removed.
-    fn reap_tag(&mut self, tag: Uuid) -> bool {
-        let mut removed = false;
-        let mut empty_names = Vec::new();
-        for (name, entries) in &mut self.entries {
-            let before = entries.len();
-            entries.retain(|e| e.tag != tag);
-            if entries.len() != before {
-                removed = true;
+    /// Add a live entry under its name and index its tag.
+    fn insert_live(&mut self, entry: RegistryEntry) {
+        let tag = entry.tag;
+        let name = match self.entries.entry(Arc::from(entry.name.as_str())) {
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().push(entry);
+                Arc::clone(slot.key())
             }
-            if entries.is_empty() {
-                empty_names.push(name.clone());
+            Entry::Vacant(slot) => {
+                let name = Arc::clone(slot.key());
+                slot.insert(vec![entry]);
+                name
             }
+        };
+        match self.tag_names.entry(tag) {
+            Entry::Vacant(slot) => {
+                slot.insert(TagNames::One(name));
+            }
+            Entry::Occupied(mut slot) => slot.get_mut().add(name),
         }
-        for name in empty_names {
-            self.entries.remove(&name);
-        }
-        removed
     }
 
+    /// Drop `tag` from the live index after its entry under `name` was removed.
+    fn unindex_tag(&mut self, tag: Uuid, name: &str) {
+        let Entry::Occupied(mut slot) = self.tag_names.entry(tag) else {
+            return;
+        };
+        let now_unindexed = match slot.get_mut() {
+            TagNames::One(home) => &**home == name,
+            TagNames::Many(homes) => {
+                if let Some(i) = homes.iter().position(|home| &**home == name) {
+                    homes.swap_remove(i);
+                }
+                homes.is_empty()
+            }
+        };
+        if now_unindexed {
+            slot.remove();
+        }
+    }
+
+    /// Reap the live entry for `tag` regardless of which name it lives under.
+    fn reap_tag(&mut self, tag: Uuid) {
+        match self.tag_names.remove(&tag) {
+            None => {}
+            Some(TagNames::One(name)) => self.remove_live(tag, &name),
+            Some(TagNames::Many(names)) => {
+                for name in names {
+                    self.remove_live(tag, &name);
+                }
+            }
+        }
+    }
+
+    /// Remove the entry for `tag` under `name`, dropping the name once empty.
+    fn remove_live(&mut self, tag: Uuid, name: &str) {
+        if let Some(entries) = self.entries.get_mut(name) {
+            entries.retain(|e| e.tag != tag);
+            if entries.is_empty() {
+                self.entries.remove(name);
+            }
+        }
+    }
+
+    /// Evict the oldest tombstones beyond the cap. Generations grow with
+    /// insertion, so the front of `tombstone_order` is the minimum generation.
     fn enforce_tombstone_cap(&mut self) {
         while self.tombstones.len() > self.max_tombstones {
-            if let Some(&victim) = self
-                .tombstones
-                .iter()
-                .min_by_key(|(_, t)| t.generation)
-                .map(|(tag, _)| tag)
-            {
-                self.tombstones.remove(&victim);
-            } else {
+            let Some(victim) = self.tombstone_order.pop_front() else {
                 break;
-            }
+            };
+            self.tombstones.remove(&victim);
         }
     }
 
@@ -155,8 +225,18 @@ impl Registry {
     /// Returns the number of tombstones expired.
     pub fn expire_tombstones(&mut self, stable_generation: u64) -> usize {
         let before = self.tombstones.len();
-        self.tombstones
-            .retain(|_, t| t.generation > stable_generation);
+        // Oldest first: stop at the first tombstone newer than the watermark.
+        while let Some(&tag) = self.tombstone_order.front() {
+            if self
+                .tombstones
+                .get(&tag)
+                .is_some_and(|t| t.generation > stable_generation)
+            {
+                break;
+            }
+            self.tombstone_order.pop_front();
+            self.tombstones.remove(&tag);
+        }
         before - self.tombstones.len()
     }
 
@@ -174,23 +254,31 @@ impl Registry {
         self.tombstones.len()
     }
 
+    /// Number of registered names, i.e. `registered().len()`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no name is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Register a name to a process. Returns the unique tag for this registration.
     ///
     /// If the name is already registered, the new registration is added alongside
     /// existing ones. `lookup` uses LWW to pick the winner.
     pub fn register(&mut self, name: &str, pid: ProcessId, node_id: u64, timestamp: u64) -> Uuid {
         let tag = Uuid::new_v4();
-        let entry = RegistryEntry {
+        self.insert_live(RegistryEntry {
             name: name.to_string(),
             pid,
             tag,
             timestamp,
             node_id,
-        };
-        self.entries
-            .entry(name.to_string())
-            .or_default()
-            .push(entry);
+        });
         tag
     }
 
@@ -218,13 +306,13 @@ impl Registry {
         if entries.is_empty() {
             return None;
         }
-        let tags: Vec<Uuid> = entries.iter().map(|e| e.tag).collect();
-        let mut deltas = Vec::with_capacity(tags.len());
-        for tag in tags {
-            self.tombstone(tag, name);
+        let mut deltas = Vec::with_capacity(entries.len());
+        for entry in entries {
+            self.unindex_tag(entry.tag, name);
+            self.tombstone(entry.tag, name);
             deltas.push(RegistryDelta::Remove {
-                name: name.to_string(),
-                tag,
+                name: entry.name,
+                tag: entry.tag,
             });
         }
         Some(deltas)
@@ -245,47 +333,31 @@ impl Registry {
 
     /// Remove all registrations for a given PID.
     pub fn remove_by_pid(&mut self, pid: ProcessId) {
-        let names: Vec<String> = self.entries.keys().cloned().collect();
-        for name in names {
-            let removed: Vec<Uuid> = self.entries.get(&name).map_or_else(Vec::new, |entries| {
-                entries
-                    .iter()
-                    .filter(|e| e.pid == pid)
-                    .map(|e| e.tag)
-                    .collect()
-            });
-            for tag in &removed {
-                self.tombstone(*tag, &name);
-            }
-            if let Some(entries) = self.entries.get_mut(&name) {
-                entries.retain(|e| e.pid != pid);
-                if entries.is_empty() {
-                    self.entries.remove(&name);
-                }
-            }
-        }
+        self.remove_where(|e| e.pid == pid);
     }
 
     /// Remove all registrations from a given node.
     pub fn remove_by_node(&mut self, node_id: u64) {
-        let names: Vec<String> = self.entries.keys().cloned().collect();
-        for name in names {
-            let removed: Vec<Uuid> = self.entries.get(&name).map_or_else(Vec::new, |entries| {
-                entries
-                    .iter()
-                    .filter(|e| e.node_id == node_id)
-                    .map(|e| e.tag)
-                    .collect()
-            });
-            for tag in &removed {
-                self.tombstone(*tag, &name);
-            }
-            if let Some(entries) = self.entries.get_mut(&name) {
-                entries.retain(|e| e.node_id != node_id);
-                if entries.is_empty() {
-                    self.entries.remove(&name);
+        self.remove_where(|e| e.node_id == node_id);
+    }
+
+    /// Remove and tombstone every entry matching `pred` in a single pass over
+    /// the names, keeping a name only for the entries actually removed.
+    fn remove_where(&mut self, pred: impl Fn(&RegistryEntry) -> bool) {
+        let mut removed: Vec<(Uuid, Arc<str>)> = Vec::new();
+        self.entries.retain(|name, entries| {
+            entries.retain(|e| {
+                let hit = pred(e);
+                if hit {
+                    removed.push((e.tag, Arc::clone(name)));
                 }
-            }
+                !hit
+            });
+            !entries.is_empty()
+        });
+        for (tag, name) in removed {
+            self.unindex_tag(tag, &name);
+            self.tombstone(tag, &name);
         }
     }
 
@@ -307,21 +379,21 @@ impl Registry {
                 if self.tombstones.contains_key(&entry.tag) {
                     return;
                 }
+                let existing = self.entries.get(entry.name.as_str());
+                // Check for idempotent add (tag already exists)
+                if existing.is_some_and(|entries| entries.iter().any(|e| e.tag == entry.tag)) {
+                    return;
+                }
                 // Detect a same-name conflict against the existing live winner
-                // BEFORE inserting, so we can compare against the prior state.
-                let conflicting_winner = self
-                    .lookup(&entry.name)
+                // (what `lookup` returns) BEFORE inserting, so we can compare
+                // against the prior state.
+                let conflicting_winner = existing
+                    .and_then(|entries| entries.iter().max_by(|a, b| Self::lww_cmp(a, b)))
                     .filter(|w| w.tag != entry.tag && w.pid != entry.pid)
                     .cloned();
 
-                let entries = self.entries.entry(entry.name.clone()).or_default();
-                // Check for idempotent add (tag already exists)
-                if entries.iter().any(|e| e.tag == entry.tag) {
-                    return;
-                }
-                entries.push(entry.clone());
-
                 if let Some(prior_winner) = conflicting_winner {
+                    self.insert_live(entry.clone());
                     // Both registrations are live. Determine the deterministic
                     // LWW winner/loser and surface the conflict.
                     let (winner, loser) = if Self::lww_cmp(&entry, &prior_winner).is_gt() {
@@ -334,6 +406,8 @@ impl Registry {
                         winner,
                         loser,
                     });
+                } else {
+                    self.insert_live(entry);
                 }
             }
             RegistryDelta::Remove { name, tag } => {
@@ -956,5 +1030,73 @@ mod tests {
             "tombstones must stay bounded, got {}",
             reg.tombstone_count()
         );
+    }
+
+    #[test]
+    fn tombstone_cap_evicts_oldest_first() {
+        let mut reg = Registry::new();
+        reg.max_tombstones = 2;
+        let (oldest, middle, newest) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let remove = |tag| RegistryDelta::Remove {
+            name: "x".to_string(),
+            tag,
+        };
+        reg.merge_delta(remove(oldest));
+        reg.merge_delta(remove(middle));
+        // Re-tombstoning keeps the original generation: `oldest` stays oldest.
+        reg.merge_delta(remove(oldest));
+        reg.merge_delta(remove(newest));
+        assert_eq!(reg.tombstone_count(), 2);
+
+        let add = |tag: Uuid| {
+            RegistryDelta::Add(RegistryEntry {
+                name: tag.to_string(),
+                pid: pid(1, 1),
+                tag,
+                timestamp: 100,
+                node_id: 1,
+            })
+        };
+        reg.merge_delta(add(middle));
+        reg.merge_delta(add(newest));
+        assert!(
+            reg.is_empty(),
+            "retained tombstones must still block re-adds"
+        );
+        // Known limitation: the evicted (oldest) tombstone no longer blocks.
+        reg.merge_delta(add(oldest));
+        assert_eq!(reg.len(), 1, "the oldest tombstone must be the one evicted");
+    }
+
+    // ── Regression: a tag live under several names ─────────────────────
+
+    #[test]
+    fn remove_reaps_a_tag_live_under_several_names() {
+        // A peer may re-add a tag under further names. A Remove for that tag
+        // must reap every live copy, whatever name it carries.
+        let mut reg = Registry::new();
+        let tag = Uuid::new_v4();
+        for name in ["first", "second", "third"] {
+            reg.merge_delta(RegistryDelta::Add(RegistryEntry {
+                name: name.to_string(),
+                pid: pid(2, 1),
+                tag,
+                timestamp: 100,
+                node_id: 2,
+            }));
+        }
+        assert_eq!(reg.len(), 3);
+
+        // Unregistering one name leaves the other copies live.
+        reg.unregister("first");
+        assert_eq!(reg.len(), 2);
+
+        reg.merge_delta(RegistryDelta::Remove {
+            name: "first".to_string(),
+            tag,
+        });
+        assert!(reg.lookup("second").is_none());
+        assert!(reg.lookup("third").is_none());
+        assert!(reg.is_empty());
     }
 }

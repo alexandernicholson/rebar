@@ -4,13 +4,26 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "C-ABI FFI bindings for the Rebar actor runtime"
+description = "C-ABI FFI bindings for the Rebar actor runtime. The default `mimalloc` feature installs mimalloc as the global allocator; disable default features to opt out."
 
 [lib]
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-rebar = { path = "../rebar" }
 rebar-core = { path = "../rebar-core" }
 rmpv = "1"
 tokio = { version = "1", features = ["full"] }
+# Local-dynamic TLS: the cdylib is loaded with dlopen (Python ctypes, Deno),
+# where mimalloc's default initial-exec TLS model can fail to load once the
+# static TLS reserve is used up.
+mimalloc = { version = "0.1", optional = true, features = ["local_dynamic_tls"] }
+
+[features]
+# `mimalloc` (default) installs mimalloc as the `#[global_allocator]`. That is
+# the point for the cdylib shipped to Go/Python/TypeScript/C clients, but it
+# applies equally to any Rust binary that links this crate's rlib: such a
+# binary gets mimalloc as its global allocator, and if it declares its own
+# `#[global_allocator]` it fails to compile. Rust consumers that want their own
+# (or the system) allocator must depend with `default-features = false`.
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]

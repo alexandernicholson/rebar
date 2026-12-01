@@ -47,7 +47,7 @@ impl ProcessContext {
     /// # Errors
     ///
     /// Returns `SendError` if the destination process is not reachable.
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn send(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError> {
         self.router.route(self.pid, dest, payload)
     }
@@ -193,10 +193,28 @@ impl Runtime {
     ///
     /// The spawned task is wrapped so that panics are caught and do not
     /// crash the runtime. After the handler completes (normally or via panic),
-    /// the process is removed from the process table.
+    /// the process is removed from the process table. Never waits; see
+    /// [`spawn_now`](Self::spawn_now) for the synchronous form.
     #[cfg_attr(feature = "tracing", instrument(level = "trace", skip(self, handler), fields(node_id = self.node_id)))]
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn spawn<F, Fut>(&self, handler: F) -> ProcessId
+    where
+        F: FnOnce(ProcessContext) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_now(handler)
+    }
+
+    /// Synchronous form of [`spawn`](Self::spawn) for callers outside an
+    /// async context (e.g. FFI). The process task is spawned on the current
+    /// Tokio runtime before this returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime context, like
+    /// [`tokio::spawn`]; enter one first with `Handle::enter`.
+    #[cfg_attr(feature = "tracing", instrument(level = "trace", skip(self, handler), fields(node_id = self.node_id)))]
+    pub fn spawn_now<F, Fut>(&self, handler: F) -> ProcessId
     where
         F: FnOnce(ProcessContext) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -229,14 +247,10 @@ impl Runtime {
             impl Drop for CleanupGuard {
                 fn drop(&mut self) {
                     // Full death-time cleanup: unregister names, fire DOWN
-                    // notifications, run exit hooks. Defer the expensive
-                    // channel deallocation (mpsc block freeing) off the hot
-                    // path by moving the ProcessHandle to a spawned task.
-                    if let Some((_pid, handle)) = self.table.cleanup_process(self.pid) {
-                        tokio::spawn(async move {
-                            drop(handle);
-                        });
-                    }
+                    // notifications, run exit hooks. The handle is dropped
+                    // inline: the receiver is already gone, so this only
+                    // frees the mailbox allocation.
+                    drop(self.table.cleanup_process(self.pid));
                 }
             }
             let _guard = CleanupGuard { table, pid };
@@ -248,14 +262,28 @@ impl Runtime {
 
     /// Send a message to a process by PID from outside any process context.
     ///
+    /// Uses a synthetic PID of `<node_id, 0>` as the sender. Never waits;
+    /// see [`send_now`](Self::send_now) for the synchronous form.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SendError` if the destination process is not reachable.
+    #[cfg_attr(feature = "tracing", instrument(level = "trace", skip(self, payload)))]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn send(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError> {
+        self.send_now(dest, payload)
+    }
+
+    /// Synchronous form of [`send`](Self::send) for callers outside an async
+    /// context (e.g. FFI). The message is enqueued immediately.
+    ///
     /// Uses a synthetic PID of `<node_id, 0>` as the sender.
     ///
     /// # Errors
     ///
     /// Returns `SendError` if the destination process is not reachable.
     #[cfg_attr(feature = "tracing", instrument(level = "trace", skip(self, payload)))]
-    #[allow(clippy::unused_async)]
-    pub async fn send(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError> {
+    pub fn send_now(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError> {
         let from = ProcessId::new(self.node_id, 0);
         self.router.route(from, dest, payload)
     }
@@ -292,12 +320,24 @@ impl Runtime {
     ///
     /// Returns `SendError::NameNotRegistered` if no process is registered
     /// under the name, or any other `SendError` from the send itself.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn send_named(&self, name: &str, payload: rmpv::Value) -> Result<(), SendError> {
+        self.send_named_now(name, payload)
+    }
+
+    /// Synchronous form of [`send_named`](Self::send_named) for callers
+    /// outside an async context (e.g. FFI).
+    ///
+    /// # Errors
+    ///
+    /// Returns `SendError::NameNotRegistered` if no process is registered
+    /// under the name, or any other `SendError` from the send itself.
+    pub fn send_named_now(&self, name: &str, payload: rmpv::Value) -> Result<(), SendError> {
         let dest = self
             .table
             .whereis(name)
             .ok_or_else(|| SendError::NameNotRegistered(name.to_string()))?;
-        self.send(dest, payload).await
+        self.send_now(dest, payload)
     }
 
     /// Have `watcher` monitor `target`. See [`ProcessTable::monitor`].
@@ -757,10 +797,7 @@ mod tests {
 
     #[test]
     fn runtime_builder_custom_threads() {
-        let (tokio_rt, rebar_rt) = RuntimeBuilder::new(2)
-            .worker_threads(2)
-            .build()
-            .unwrap();
+        let (tokio_rt, rebar_rt) = RuntimeBuilder::new(2).worker_threads(2).build().unwrap();
         assert_eq!(rebar_rt.node_id(), 2);
         tokio_rt.block_on(async {
             let pid = rebar_rt.spawn(|_ctx| async {}).await;
@@ -792,5 +829,22 @@ mod tests {
             .unwrap();
 
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_now_runs_handler_from_sync_code_in_runtime_context() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt = Runtime::new(1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pid = {
+            let _guard = tokio_rt.enter();
+            rt.spawn_now(move |ctx| async move {
+                let _ = done_tx.send(ctx.self_pid());
+            })
+        };
+        assert_eq!(tokio_rt.block_on(done_rx).unwrap(), pid);
     }
 }

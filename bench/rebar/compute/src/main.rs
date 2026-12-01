@@ -6,6 +6,11 @@ use rebar_core::runtime::Runtime;
 use rebar_core::supervisor::{RestartStrategy, SupervisorSpec, start_supervisor};
 use tokio::net::TcpListener;
 
+// rebar-core leaves the allocator to the application; bench servers use
+// mimalloc (both stacks, so the comparison stays like for like).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<Runtime>,

@@ -2,6 +2,11 @@ use actix_web::{web, App, HttpResponse, HttpServer};
 use bench_actix_common::{fib, ComputeRequest, ComputeResponse};
 use tracing::info;
 
+// Same allocator as the rebar bench servers, so the comparison stays like
+// for like.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 async fn health() -> HttpResponse {
     HttpResponse::Ok().body("ok")
 }

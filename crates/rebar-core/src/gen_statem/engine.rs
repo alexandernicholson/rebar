@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::gen_server::CallError;
 use crate::process::mailbox::Mailbox;
-use crate::process::table::ProcessHandle;
+use crate::process::table::{ProcessHandle, ProcessTable};
 use crate::process::{ExitReason, ProcessId, SendError};
 use crate::runtime::Runtime;
 
@@ -100,10 +101,122 @@ struct QueuedEvent<Reply> {
     postponable: bool,
 }
 
+/// A copy of a postponable Cast or Info event, kept while `handle_event`
+/// consumes the original so that `Action::Postpone` can re-queue it.
+struct Replay {
+    info: bool,
+    payload: rmpv::Value,
+}
+
+impl Replay {
+    /// Re-queue the in-flight event behind the already postponed ones, if it
+    /// can be postponed.
+    fn postpone<Reply>(replay: &mut Option<Self>, postponed: &mut Vec<QueuedEvent<Reply>>) {
+        if let Some(Self { info, payload }) = replay.take() {
+            postponed.push(QueuedEvent {
+                event_type: if info {
+                    EventType::Info
+                } else {
+                    EventType::Cast
+                },
+                payload,
+                postponable: true,
+            });
+        }
+    }
+}
+
 /// Active timeout tracked by the engine.
 struct ActiveTimeout {
     payload: rmpv::Value,
     sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// The armed generic (named) timeouts, driven by one timer set to the earliest
+/// deadline.
+///
+/// The timer is re-targeted only when the set changes (arm, cancel, fire), so a
+/// loop pass merely polls it, and the earliest entry is found by reference.
+#[derive(Default)]
+struct GenericTimeouts {
+    /// Armed timeouts in arming order (re-arming a name keeps its slot); the
+    /// order breaks ties between equal deadlines.
+    entries: Vec<GenericTimeout>,
+    /// Created on first arm and reused afterwards.
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+struct GenericTimeout {
+    name: String,
+    deadline: Instant,
+    payload: rmpv::Value,
+}
+
+impl GenericTimeouts {
+    /// Arm the timeout `name` to fire after `duration`, replacing any timeout
+    /// already armed under that name.
+    fn arm(&mut self, name: String, duration: Duration, payload: rmpv::Value) {
+        let deadline = deadline_after(duration);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
+            entry.deadline = deadline;
+            entry.payload = payload;
+        } else {
+            self.entries.push(GenericTimeout {
+                name,
+                deadline,
+                payload,
+            });
+        }
+        self.retarget();
+    }
+
+    /// Cancel the timeout `name`, if armed.
+    fn cancel(&mut self, name: &str) {
+        if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+            self.entries.remove(index);
+            self.retarget();
+        }
+    }
+
+    /// Point the timer at the earliest armed deadline.
+    fn retarget(&mut self) {
+        let Some(deadline) = self.entries.iter().map(|e| e.deadline).min() else {
+            return;
+        };
+        match &mut self.timer {
+            Some(timer) if timer.deadline() == deadline => {}
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+    }
+
+    /// Wait for the earliest timeout to fire, then disarm it and return its
+    /// name and payload. Never resolves while no generic timeout is armed.
+    async fn next_expired(&mut self) -> (String, rmpv::Value) {
+        match &mut self.timer {
+            Some(timer) if !self.entries.is_empty() => timer.as_mut().await,
+            _ => return std::future::pending().await,
+        }
+        // The timer tracks the earliest deadline, so that entry is the one due.
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.deadline)
+            .map(|(index, _)| index)
+            .expect("entries is non-empty");
+        let GenericTimeout { name, payload, .. } = self.entries.remove(index);
+        self.retarget();
+        (name, payload)
+    }
+}
+
+/// The instant `duration` from now, saturating far in the future like
+/// `tokio::time::sleep` does instead of overflowing.
+fn deadline_after(duration: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(duration)
+        .unwrap_or_else(|| now + Duration::from_hours(24 * 365 * 30))
 }
 
 /// Spawn a `GenStatem` as a process in the runtime.
@@ -113,7 +226,7 @@ struct ActiveTimeout {
 ///
 /// # Panics
 ///
-/// Panics are caught by the inner tokio task; a panic in `init` or
+/// Panics are caught by tokio at the task boundary; a panic in `init` or
 /// `handle_event` will cause the state machine to stop without crashing
 /// the runtime.
 #[allow(clippy::too_many_lines, clippy::unused_async)]
@@ -136,7 +249,24 @@ pub async fn spawn_gen_statem<S: GenStatem>(
     let table = Arc::clone(runtime.table());
 
     tokio::spawn(async move {
-        let inner = tokio::spawn(async move {
+        // Panic isolation without a second task: whether the loop returns,
+        // panics (tokio drops the future while unwinding) or is cancelled, the
+        // guard runs the canonical death path. `cleanup_process` is what fires
+        // monitor DOWN messages, unregisters names, and invokes exit hooks —
+        // bypassing it on a panic would silently leak the process's identity
+        // and hang any watcher.
+        struct CleanupGuard {
+            table: Arc<ProcessTable>,
+            pid: ProcessId,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                self.table.cleanup_process(self.pid);
+            }
+        }
+        let _guard = CleanupGuard { table, pid };
+
+        let run = async move {
             // Initialize
             let Ok((mut current_state, mut data)) = statem.init().await else {
                 return;
@@ -147,17 +277,17 @@ pub async fn spawn_gen_statem<S: GenStatem>(
             // Timeout state
             let mut state_timeout: Option<ActiveTimeout> = None;
             let mut event_timeout: Option<ActiveTimeout> = None;
-            let mut generic_timeouts: HashMap<String, ActiveTimeout> = HashMap::new();
+            let mut generic_timeouts = GenericTimeouts::default();
 
             // Postponed events queue (FIFO)
             let mut postponed: Vec<QueuedEvent<S::Reply>> = Vec::new();
 
             // Internal events queue (from NextEvent actions and enter events)
-            let mut internal_queue: Vec<QueuedEvent<S::Reply>> = Vec::new();
+            let mut internal_queue: VecDeque<QueuedEvent<S::Reply>> = VecDeque::new();
 
             // Fire initial state enter if enabled
             if state_enter {
-                internal_queue.push(QueuedEvent {
+                internal_queue.push_back(QueuedEvent {
                     event_type: EventType::Enter {
                         old_state_name: format!("{current_state:?}"),
                     },
@@ -168,8 +298,7 @@ pub async fn spawn_gen_statem<S: GenStatem>(
 
             loop {
                 // Process internal events first (enter events, NextEvent, replayed postponed)
-                if !internal_queue.is_empty() {
-                    let event = internal_queue.remove(0);
+                if let Some(event) = internal_queue.pop_front() {
                     if dispatch_event(
                         &statem,
                         event,
@@ -193,9 +322,7 @@ pub async fn spawn_gen_statem<S: GenStatem>(
 
                 // Build the next external/timeout event. We construct a full
                 // QueuedEvent (carrying its EventType and payload) so that a
-                // postponed event is replayed with its original type and content,
-                // and so a postponed Call still owns its reply_tx and stays
-                // answerable.
+                // postponed event is replayed with its original type and content.
                 //
                 // Fairness: timeouts are checked first in the biased select only
                 // when they are actually armed and ready. tokio's biased select
@@ -227,7 +354,7 @@ pub async fn spawn_gen_statem<S: GenStatem>(
                         }
                     }
 
-                    name_payload = next_generic_timeout(&mut generic_timeouts) => {
+                    name_payload = generic_timeouts.next_expired() => {
                         let (name, payload) = name_payload;
                         QueuedEvent {
                             event_type: EventType::Timeout(name),
@@ -281,7 +408,7 @@ pub async fn spawn_gen_statem<S: GenStatem>(
                         event_timeout = None;
                         QueuedEvent {
                             event_type: EventType::Info,
-                            payload: msg.payload().clone(),
+                            payload: msg.into_payload(),
                             postponable: true,
                         }
                     }
@@ -306,23 +433,8 @@ pub async fn spawn_gen_statem<S: GenStatem>(
                     break;
                 }
             }
-        });
-
-        // Panic isolation: whether the inner task completes normally or panics,
-        // run the canonical death path. `cleanup_process` is what fires monitor
-        // DOWN messages, unregisters names, and invokes exit hooks — bypassing
-        // it on an inner-task panic would silently leak the process's identity
-        // and hang any watcher. The `Err` branch is reached only on an abnormal
-        // exit (panic or cancellation); we still run the same cleanup so the
-        // crash is observable to monitors rather than swallowed.
-        let exit = inner.await;
-        if let Err(join_err) = &exit {
-            debug_assert!(
-                join_err.is_panic() || join_err.is_cancelled(),
-                "unexpected JoinError variant"
-            );
-        }
-        table.cleanup_process(pid);
+        };
+        run.await;
     });
 
     GenStatemRef {
@@ -340,31 +452,6 @@ async fn wait_for_timeout(timeout: &mut Option<ActiveTimeout>) {
     }
 }
 
-/// Wait for the next generic timeout to fire. Returns the name and payload.
-///
-/// If there are no active generic timeouts, this future never resolves.
-async fn next_generic_timeout(
-    timeouts: &mut HashMap<String, ActiveTimeout>,
-) -> (String, rmpv::Value) {
-    if timeouts.is_empty() {
-        return std::future::pending::<(String, rmpv::Value)>().await;
-    }
-
-    // Find the timeout with the earliest deadline.
-    let (earliest_name, earliest_deadline) = timeouts
-        .iter()
-        .map(|(name, t)| (name.clone(), t.sleep.deadline()))
-        .min_by_key(|(_, d)| *d)
-        .expect("timeouts is non-empty");
-
-    tokio::time::sleep_until(earliest_deadline).await;
-
-    let timeout = timeouts
-        .remove(&earliest_name)
-        .expect("timeout was just found");
-    (earliest_name, timeout.payload)
-}
-
 /// The event loop's mutable scratch state, bundled by reference so it can be
 /// threaded through dispatch without an unwieldy argument list. The fields are
 /// borrowed from separate loop locals (which the `select!` needs as disjoint
@@ -372,16 +459,18 @@ async fn next_generic_timeout(
 struct EventCtx<'a, S: GenStatem> {
     state_timeout: &'a mut Option<ActiveTimeout>,
     event_timeout: &'a mut Option<ActiveTimeout>,
-    generic_timeouts: &'a mut HashMap<String, ActiveTimeout>,
+    generic_timeouts: &'a mut GenericTimeouts,
     postponed: &'a mut Vec<QueuedEvent<S::Reply>>,
-    internal_queue: &'a mut Vec<QueuedEvent<S::Reply>>,
+    internal_queue: &'a mut VecDeque<QueuedEvent<S::Reply>>,
 }
 
 /// Dispatch a single `QueuedEvent` to `handle_event` and apply the result.
 ///
-/// Owns the event so that, if the transition postpones it, the *original*
-/// `EventType` (including a Call's `reply_tx`) and payload can be re-queued for
-/// replay on the next state change.
+/// The event type and payload move into `handle_event`. `Action::Postpone` can
+/// only re-queue a postponable Cast or Info event, so only those keep a copy of
+/// the payload for replay: a Call is not re-queued (its reply channel went to
+/// `handle_event`; dropped unanswered, the caller sees `ServerDead`), and
+/// internal, timeout and enter events are not postponable.
 ///
 /// Returns `true` if the state machine should stop.
 async fn dispatch_event<S: GenStatem>(
@@ -392,28 +481,26 @@ async fn dispatch_event<S: GenStatem>(
     ctx: EventCtx<'_, S>,
     state_enter: bool,
 ) -> bool {
-    let EventCtx {
-        state_timeout,
-        event_timeout,
-        generic_timeouts,
-        postponed,
-        internal_queue,
-    } = ctx;
     let QueuedEvent {
         event_type,
         payload,
         postponable,
     } = event;
 
-    // Split the event_type into a re-buildable descriptor plus the (optional)
-    // reply channel. handle_event consumes a freshly-rebuilt EventType; if the
-    // transition postpones, we reconstruct the QueuedEvent from the descriptor
-    // and the reply_tx so the postponed type and any pending call survive.
-    let (descriptor, reply_tx) = split_event_type(event_type);
-    let dispatch_type = rebuild_event_type::<S::Reply>(&descriptor, reply_tx);
+    let mut replay = match (&event_type, postponable) {
+        (EventType::Cast, true) => Some(Replay {
+            info: false,
+            payload: payload.clone(),
+        }),
+        (EventType::Info, true) => Some(Replay {
+            info: true,
+            payload: payload.clone(),
+        }),
+        _ => None,
+    };
 
     let result = statem
-        .handle_event(dispatch_type, payload.clone(), current_state, data)
+        .handle_event(event_type, payload, current_state, data)
         .await;
 
     handle_result(
@@ -421,110 +508,36 @@ async fn dispatch_event<S: GenStatem>(
         result,
         current_state,
         data,
-        state_timeout,
-        event_timeout,
-        generic_timeouts,
-        postponed,
-        internal_queue,
+        ctx,
         state_enter,
-        postponable,
-        &descriptor,
-        &payload,
+        &mut replay,
     )
     .await
 }
 
-/// A clonable description of an `EventType` that omits the non-clonable
-/// `reply_tx`. Used to reconstruct a postponed event's original type.
-#[derive(Clone)]
-enum EventDescriptor {
-    /// A Call. The reply channel is carried separately.
-    Call,
-    Cast,
-    Info,
-    StateTimeout,
-    Timeout(String),
-    EventTimeout,
-    Internal,
-    Enter { old_state_name: String },
-}
-
-/// Split an `EventType` into a clonable descriptor and the reply channel it
-/// may have carried (only present for `Call`).
-fn split_event_type<Reply>(
-    event_type: EventType<Reply>,
-) -> (EventDescriptor, Option<oneshot::Sender<Reply>>) {
-    match event_type {
-        EventType::Call(tx) => (EventDescriptor::Call, Some(tx)),
-        EventType::Cast => (EventDescriptor::Cast, None),
-        EventType::Info => (EventDescriptor::Info, None),
-        EventType::StateTimeout => (EventDescriptor::StateTimeout, None),
-        EventType::Timeout(name) => (EventDescriptor::Timeout(name), None),
-        EventType::EventTimeout => (EventDescriptor::EventTimeout, None),
-        EventType::Internal => (EventDescriptor::Internal, None),
-        EventType::Enter { old_state_name } => {
-            (EventDescriptor::Enter { old_state_name }, None)
-        }
-    }
-}
-
-/// Rebuild an `EventType` from a descriptor and an optional reply channel.
-fn rebuild_event_type<Reply>(
-    descriptor: &EventDescriptor,
-    reply_tx: Option<oneshot::Sender<Reply>>,
-) -> EventType<Reply> {
-    match descriptor {
-        EventDescriptor::Call => {
-            EventType::Call(reply_tx.expect("Call descriptor without reply_tx"))
-        }
-        EventDescriptor::Cast => EventType::Cast,
-        EventDescriptor::Info => EventType::Info,
-        EventDescriptor::StateTimeout => EventType::StateTimeout,
-        EventDescriptor::Timeout(name) => EventType::Timeout(name.clone()),
-        EventDescriptor::EventTimeout => EventType::EventTimeout,
-        EventDescriptor::Internal => EventType::Internal,
-        EventDescriptor::Enter { old_state_name } => EventType::Enter {
-            old_state_name: old_state_name.clone(),
-        },
-    }
-}
-
 /// Handle the result of `handle_event`, applying transitions and actions.
 ///
+/// `replay` holds the in-flight event's copy for `Action::Postpone`, or `None`
+/// if the event cannot be postponed.
+///
 /// Returns `true` if the state machine should stop.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn handle_result<S: GenStatem>(
     statem: &S,
     result: TransitionResult<S::State, S::Data, S::Reply>,
     current_state: &mut S::State,
     data: &mut S::Data,
-    state_timeout: &mut Option<ActiveTimeout>,
-    event_timeout: &mut Option<ActiveTimeout>,
-    generic_timeouts: &mut HashMap<String, ActiveTimeout>,
-    postponed: &mut Vec<QueuedEvent<S::Reply>>,
-    internal_queue: &mut Vec<QueuedEvent<S::Reply>>,
+    ctx: EventCtx<'_, S>,
     state_enter: bool,
-    postponable: bool,
-    descriptor: &EventDescriptor,
-    event_payload: &rmpv::Value,
+    replay: &mut Option<Replay>,
 ) -> bool {
-    // Push the in-flight event onto the postponed queue, preserving its original
-    // EventType and payload (fixes the previous Cast-as-stand-in loss). A Call
-    // cannot be postponed because its reply_tx was consumed by handle_event; in
-    // that case we send an explicit ServerDead-style error reply rather than
-    // silently dropping the caller's oneshot.
-    let postpone_event =
-        |postponed: &mut Vec<QueuedEvent<S::Reply>>| match descriptor {
-            EventDescriptor::Call => {
-                // reply_tx already consumed; dropping it surfaces ServerDead to
-                // the awaiting caller instead of hanging it.
-            }
-            _ => postponed.push(QueuedEvent {
-                event_type: rebuild_event_type::<S::Reply>(descriptor, None),
-                payload: event_payload.clone(),
-                postponable: true,
-            }),
-        };
+    let EventCtx {
+        state_timeout,
+        event_timeout,
+        generic_timeouts,
+        postponed,
+        internal_queue,
+    } = ctx;
 
     match result {
         TransitionResult::NextState {
@@ -533,7 +546,9 @@ async fn handle_result<S: GenStatem>(
             actions,
         } => {
             let state_changed = *current_state != new_state;
-            let old_state_name = format!("{current_state:?}");
+            // Only a state-enter event needs the old state's name.
+            let old_state_name =
+                (state_changed && state_enter).then(|| format!("{current_state:?}"));
             *current_state = new_state;
             *data = new_data;
 
@@ -553,27 +568,24 @@ async fn handle_result<S: GenStatem>(
                 internal_queue,
             );
 
-            if should_postpone && postponable {
-                postpone_event(postponed);
+            if should_postpone {
+                Replay::postpone(replay, postponed);
             }
 
             if state_changed {
-                // Replay postponed events: prepend to internal queue in FIFO order
-                let replayed = std::mem::take(postponed);
-                let existing = std::mem::take(internal_queue);
-                *internal_queue = replayed;
-                internal_queue.extend(existing);
+                // Replay postponed events, in FIFO order, ahead of the queued
+                // internal events.
+                while let Some(event) = postponed.pop() {
+                    internal_queue.push_front(event);
+                }
 
                 // Fire state enter callback (at the front, before replayed events)
-                if state_enter {
-                    internal_queue.insert(
-                        0,
-                        QueuedEvent {
-                            event_type: EventType::Enter { old_state_name },
-                            payload: rmpv::Value::Nil,
-                            postponable: false,
-                        },
-                    );
+                if let Some(old_state_name) = old_state_name {
+                    internal_queue.push_front(QueuedEvent {
+                        event_type: EventType::Enter { old_state_name },
+                        payload: rmpv::Value::Nil,
+                        postponable: false,
+                    });
                 }
             }
 
@@ -593,8 +605,8 @@ async fn handle_result<S: GenStatem>(
                 internal_queue,
             );
 
-            if should_postpone && postponable {
-                postpone_event(postponed);
+            if should_postpone {
+                Replay::postpone(replay, postponed);
             }
 
             false
@@ -608,8 +620,8 @@ async fn handle_result<S: GenStatem>(
                 internal_queue,
             );
 
-            if should_postpone && postponable {
-                postpone_event(postponed);
+            if should_postpone {
+                Replay::postpone(replay, postponed);
             }
 
             false
@@ -645,8 +657,8 @@ fn process_actions<State, Reply>(
     actions: Vec<Action<State, Reply>>,
     state_timeout: &mut Option<ActiveTimeout>,
     event_timeout: &mut Option<ActiveTimeout>,
-    generic_timeouts: &mut HashMap<String, ActiveTimeout>,
-    internal_queue: &mut Vec<QueuedEvent<Reply>>,
+    generic_timeouts: &mut GenericTimeouts,
+    internal_queue: &mut VecDeque<QueuedEvent<Reply>>,
 ) -> bool {
     let mut should_postpone = false;
 
@@ -668,13 +680,7 @@ fn process_actions<State, Reply>(
                 });
             }
             Action::GenericTimeout(name, duration, payload) => {
-                generic_timeouts.insert(
-                    name,
-                    ActiveTimeout {
-                        payload,
-                        sleep: Box::pin(tokio::time::sleep(duration)),
-                    },
-                );
+                generic_timeouts.arm(name, duration, payload);
             }
             Action::CancelTimeout(kind) => match kind {
                 TimeoutKind::State => {
@@ -684,14 +690,14 @@ fn process_actions<State, Reply>(
                     *event_timeout = None;
                 }
                 TimeoutKind::Generic(name) => {
-                    generic_timeouts.remove(&name);
+                    generic_timeouts.cancel(&name);
                 }
             },
             Action::Postpone => {
                 should_postpone = true;
             }
             Action::NextEvent(payload) => {
-                internal_queue.push(QueuedEvent {
+                internal_queue.push_back(QueuedEvent {
                     event_type: EventType::Internal,
                     payload,
                     postponable: false,

@@ -8,6 +8,11 @@ use rebar_core::supervisor::{RestartStrategy, SupervisorSpec, start_supervisor};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+// rebar-core leaves the allocator to the application; bench servers use
+// mimalloc (both stacks, so the comparison stays like for like).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 enum KeyCommand {
     Get {
         reply: oneshot::Sender<Option<String>>,

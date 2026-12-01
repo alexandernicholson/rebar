@@ -5,6 +5,11 @@ use actix_web::{web, App, HttpResponse, HttpServer};
 use bench_actix_common::{ComputeRequest, StoreValue};
 use tracing::info;
 
+// Same allocator as the rebar bench servers, so the comparison stays like
+// for like.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct AppState {
     client: reqwest::Client,
     compute_url: String,

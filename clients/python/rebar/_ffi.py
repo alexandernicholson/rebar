@@ -11,8 +11,8 @@ class RebarPid(ctypes.Structure):
     _fields_ = [("node_id", ctypes.c_uint64), ("local_id", ctypes.c_uint64)]
 
 
-# Callback type: void (*)(rebar_pid_t)
-PROCESS_CALLBACK = ctypes.CFUNCTYPE(None, RebarPid)
+# Callback type: void (*)(rebar_pid_t, uint64_t user_data)
+PROCESS_DATA_CALLBACK = ctypes.CFUNCTYPE(None, RebarPid, ctypes.c_uint64)
 
 
 def _find_library() -> str:
@@ -49,19 +49,6 @@ def _find_library() -> str:
 
 _lib = ctypes.CDLL(_find_library())
 
-# --- Message API ---
-_lib.rebar_msg_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-_lib.rebar_msg_create.restype = ctypes.c_void_p
-
-_lib.rebar_msg_data.argtypes = [ctypes.c_void_p]
-_lib.rebar_msg_data.restype = ctypes.POINTER(ctypes.c_uint8)
-
-_lib.rebar_msg_len.argtypes = [ctypes.c_void_p]
-_lib.rebar_msg_len.restype = ctypes.c_size_t
-
-_lib.rebar_msg_free.argtypes = [ctypes.c_void_p]
-_lib.rebar_msg_free.restype = None
-
 # --- Runtime API ---
 _lib.rebar_runtime_new.argtypes = [ctypes.c_uint64]
 _lib.rebar_runtime_new.restype = ctypes.c_void_p
@@ -70,11 +57,15 @@ _lib.rebar_runtime_free.argtypes = [ctypes.c_void_p]
 _lib.rebar_runtime_free.restype = None
 
 # --- Process API ---
-_lib.rebar_spawn.argtypes = [ctypes.c_void_p, PROCESS_CALLBACK, ctypes.POINTER(RebarPid)]
-_lib.rebar_spawn.restype = ctypes.c_int32
+_lib.rebar_spawn_with_data.argtypes = [
+    ctypes.c_void_p, PROCESS_DATA_CALLBACK, ctypes.c_uint64, ctypes.POINTER(RebarPid)
+]
+_lib.rebar_spawn_with_data.restype = ctypes.c_int32
 
-_lib.rebar_send.argtypes = [ctypes.c_void_p, RebarPid, ctypes.c_void_p]
-_lib.rebar_send.restype = ctypes.c_int32
+_lib.rebar_send_bytes.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t
+]
+_lib.rebar_send_bytes.restype = ctypes.c_int32
 
 # --- Registry API ---
 _lib.rebar_register.argtypes = [
@@ -87,7 +78,7 @@ _lib.rebar_whereis.argtypes = [
 ]
 _lib.rebar_whereis.restype = ctypes.c_int32
 
-_lib.rebar_send_named.argtypes = [
-    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p
+_lib.rebar_send_named_bytes.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t
 ]
-_lib.rebar_send_named.restype = ctypes.c_int32
+_lib.rebar_send_named_bytes.restype = ctypes.c_int32

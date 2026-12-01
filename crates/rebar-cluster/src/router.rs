@@ -40,8 +40,10 @@ impl DistributedRouter {
 impl MessageRouter for DistributedRouter {
     fn route(&self, from: ProcessId, to: ProcessId, payload: rmpv::Value) -> Result<(), SendError> {
         if to.node_id() == self.node_id {
-            // Local delivery
-            let msg = Message::new(from, payload);
+            // Local delivery. Distributed messages are internal routing: do not
+            // read the system clock to stamp them (the timestamp is unread on
+            // this path).
+            let msg = Message::new_internal(from, payload);
             self.table.send(to, msg)
         } else {
             // Remote delivery: encode as frame and send to transport
@@ -57,6 +59,13 @@ impl MessageRouter for DistributedRouter {
 }
 
 /// Encode a send message into a wire protocol frame.
+///
+/// The header is the string-keyed map every released peer understands. A
+/// compact positional header (perf-cluster F4) is deliberately not emitted
+/// here: `Frame::decode` ignores the version byte and senders hard-code
+/// version 1, so switching the header without version negotiation would make
+/// old peers silently drop messages. Deferred until a version-safe decode
+/// exists on both ends.
 #[must_use]
 pub fn encode_send_frame(from: ProcessId, to: ProcessId, payload: rmpv::Value) -> Frame {
     Frame {
@@ -105,12 +114,40 @@ pub enum DeliverError {
 /// The frame header is fully attacker-controlled, so this never panics on
 /// malformed input — it returns [`DeliverError::Malformed`] instead.
 ///
+/// This borrowed form exists for callers that must retain the frame; it copies
+/// the payload. Prefer [`deliver_inbound_frame_owned`] on the transport receive
+/// path, which moves the payload.
+///
 /// # Errors
 ///
 /// Returns [`DeliverError::Malformed`] if the header is not a map or an
 /// addressing field is not a `u64`, or [`DeliverError::Send`] if the target
 /// process is not reachable.
 pub fn deliver_inbound_frame(table: &ProcessTable, frame: &Frame) -> Result<(), DeliverError> {
+    let (from, to) = inbound_addresses(frame)?;
+    let msg = Message::new_internal(from, frame.payload.clone());
+    table.send(to, msg).map_err(DeliverError::Send)
+}
+
+/// Deliver an owned inbound frame, moving its payload into the mailbox.
+///
+/// Same validation and errors as [`deliver_inbound_frame`], but no payload copy:
+/// the transport receive path yields owned frames, so handing ownership through
+/// avoids the deep clone of every inbound message (1.4 µs for a 64 KiB payload).
+///
+/// # Errors
+///
+/// Returns [`DeliverError::Malformed`] if the header is not a map or an
+/// addressing field is not a `u64`, or [`DeliverError::Send`] if the target
+/// process is not reachable.
+pub fn deliver_inbound_frame_owned(table: &ProcessTable, frame: Frame) -> Result<(), DeliverError> {
+    let (from, to) = inbound_addresses(&frame)?;
+    let msg = Message::new_internal(from, frame.payload);
+    table.send(to, msg).map_err(DeliverError::Send)
+}
+
+/// Extract the sender and destination from an inbound frame header.
+fn inbound_addresses(frame: &Frame) -> Result<(ProcessId, ProcessId), DeliverError> {
     let header = frame
         .header
         .as_map()
@@ -122,7 +159,9 @@ pub fn deliver_inbound_frame(table: &ProcessTable, frame: &Frame) -> Result<(), 
     let mut to_local: u64 = 0;
 
     for (key, value) in header {
-        let Some(key_str) = key.as_str() else { continue };
+        let Some(key_str) = key.as_str() else {
+            continue;
+        };
         let slot = match key_str {
             "from_node" => &mut from_node,
             "from_local" => &mut from_local,
@@ -135,10 +174,10 @@ pub fn deliver_inbound_frame(table: &ProcessTable, frame: &Frame) -> Result<(), 
             .ok_or(DeliverError::Malformed("addressing field is not a u64"))?;
     }
 
-    let from = ProcessId::new(from_node, from_local);
-    let to = ProcessId::new(to_node, to_local);
-    let msg = Message::new(from, frame.payload.clone());
-    table.send(to, msg).map_err(DeliverError::Send)
+    Ok((
+        ProcessId::new(from_node, from_local),
+        ProcessId::new(to_node, to_local),
+    ))
 }
 
 #[cfg(test)]

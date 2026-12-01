@@ -15,6 +15,7 @@ pub use types::{
     clippy::needless_pass_by_value
 )]
 mod tests {
+    use super::dispatcher::{ConsumerDemand, DispatchResult};
     use super::*;
     use crate::runtime::Runtime;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1532,5 +1533,212 @@ mod tests {
                 .any(|(reason, t)| *reason == CancelReason::Down && *t == tag),
             "consumer should receive Cancel{{Down}} when producer dies, got {cancels:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 34. A buffered backlog drains in order, one demand-sized step per ask
+    // -----------------------------------------------------------------------
+
+    /// A producer whose cast emits the burst `0..n`.
+    struct BurstProducer;
+
+    #[async_trait::async_trait]
+    impl GenStage for BurstProducer {
+        type State = ();
+
+        async fn init(&self) -> Result<(StageType, Self::State), String> {
+            Ok((StageType::Producer, ()))
+        }
+
+        async fn handle_cast(
+            &self,
+            msg: rmpv::Value,
+            _state: &mut Self::State,
+        ) -> Vec<rmpv::Value> {
+            let n = msg.as_u64().unwrap_or(0);
+            (0..n).map(|i| rmpv::Value::Integer(i.into())).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_backlog_drains_in_order_per_ask() {
+        let rt = Arc::new(Runtime::new(1));
+        let collected = Arc::new(Mutex::new(Vec::new()));
+
+        let producer = spawn_stage(Arc::clone(&rt), BurstProducer).await;
+        let consumer = spawn_stage(
+            Arc::clone(&rt),
+            ManualConsumer {
+                collected: Arc::clone(&collected),
+            },
+        )
+        .await;
+        let tag = consumer
+            .subscribe(&producer, SubscribeOpts::default())
+            .await
+            .unwrap();
+
+        // No demand yet, so the whole burst is buffered by the producer.
+        producer.cast(rmpv::Value::from(25)).unwrap();
+
+        // Each ask takes exactly its demand off the head of the backlog; the
+        // last one gets the 5-event remainder.
+        for expected_len in [10, 20, 25] {
+            consumer.ask(tag, 10).await.unwrap();
+            for _ in 0..10_000 {
+                if collected.lock().await.len() >= expected_len {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(collected.lock().await.len(), expected_len);
+        }
+
+        let expected: Vec<rmpv::Value> = (0..25_u64)
+            .map(|i| rmpv::Value::Integer(i.into()))
+            .collect();
+        assert_eq!(*collected.lock().await, expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // 35. A key-partitioned dispatcher is not stalled behind the buffer head
+    // -----------------------------------------------------------------------
+
+    /// Routes events below 1000 to the first subscriber and the rest to the
+    /// second, each only while that subscriber has demand.
+    #[derive(Default)]
+    struct KeyDispatcher {
+        tags: Vec<SubscriptionTag>,
+    }
+
+    impl Dispatcher for KeyDispatcher {
+        fn dispatch(
+            &mut self,
+            events: Vec<rmpv::Value>,
+            subscribers: &mut [ConsumerDemand],
+        ) -> DispatchResult {
+            let mut result = DispatchResult::default();
+            for event in events {
+                let key = usize::from(event.as_u64().is_some_and(|v| v >= 1000));
+                let sub = self.tags.get(key).and_then(|tag| {
+                    subscribers
+                        .iter_mut()
+                        .find(|s| s.tag == *tag && s.pending_demand > 0)
+                });
+                let Some(sub) = sub else {
+                    result.leftover.push(event);
+                    continue;
+                };
+                sub.pending_demand -= 1;
+                match result
+                    .deliveries
+                    .iter_mut()
+                    .find(|(tag, _)| *tag == sub.tag)
+                {
+                    Some((_, batch)) => batch.push(event),
+                    None => result.deliveries.push((sub.tag, vec![event])),
+                }
+            }
+            result
+        }
+
+        fn subscribe(&mut self, tag: SubscriptionTag) {
+            self.tags.push(tag);
+        }
+    }
+
+    /// A producer whose cast emits 100 first-key events, then 10 second-key
+    /// ones.
+    struct HeadOfLineProducer;
+
+    #[async_trait::async_trait]
+    impl GenStage for HeadOfLineProducer {
+        type State = ();
+
+        async fn init(&self) -> Result<(StageType, Self::State), String> {
+            Ok((StageType::Producer, ()))
+        }
+
+        async fn handle_cast(
+            &self,
+            _msg: rmpv::Value,
+            _state: &mut Self::State,
+        ) -> Vec<rmpv::Value> {
+            (0..100_u64)
+                .chain(1000..1010)
+                .map(|i| rmpv::Value::Integer(i.into()))
+                .collect()
+        }
+    }
+
+    /// Yield until `collected` holds at least `len` events.
+    async fn wait_for_len(collected: &Mutex<Vec<rmpv::Value>>, len: usize) {
+        for _ in 0..10_000 {
+            if collected.lock().await.len() >= len {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_dispatcher_drains_past_a_stalled_head() {
+        let rt = Arc::new(Runtime::new(1));
+        let collected_a = Arc::new(Mutex::new(Vec::new()));
+        let collected_b = Arc::new(Mutex::new(Vec::new()));
+
+        let producer = spawn_stage_with_dispatcher(
+            Arc::clone(&rt),
+            HeadOfLineProducer,
+            KeyDispatcher::default(),
+        )
+        .await;
+        let consumer_a = spawn_stage(
+            Arc::clone(&rt),
+            ManualConsumer {
+                collected: Arc::clone(&collected_a),
+            },
+        )
+        .await;
+        let consumer_b = spawn_stage(
+            Arc::clone(&rt),
+            ManualConsumer {
+                collected: Arc::clone(&collected_b),
+            },
+        )
+        .await;
+        let tag_a = consumer_a
+            .subscribe(&producer, SubscribeOpts::default())
+            .await
+            .unwrap();
+        let tag_b = consumer_b
+            .subscribe(&producer, SubscribeOpts::default())
+            .await
+            .unwrap();
+
+        // No demand yet, so all 110 events are buffered, A's 100 at the head.
+        producer.cast(rmpv::Value::Nil).unwrap();
+        producer
+            .call(rmpv::Value::Nil, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        // B's ask is first offered only A's events; the producer must widen
+        // the offer until it reaches B's.
+        consumer_b.ask(tag_b, 10).await.unwrap();
+        wait_for_len(&collected_b, 10).await;
+        let expected_b: Vec<rmpv::Value> = (1000..1010_u64)
+            .map(|i| rmpv::Value::Integer(i.into()))
+            .collect();
+        assert_eq!(*collected_b.lock().await, expected_b);
+        assert_eq!(*collected_a.lock().await, []);
+
+        // A's events stayed buffered, in order.
+        consumer_a.ask(tag_a, 100).await.unwrap();
+        wait_for_len(&collected_a, 100).await;
+        let expected_a: Vec<rmpv::Value> = (0..100_u64)
+            .map(|i| rmpv::Value::Integer(i.into()))
+            .collect();
+        assert_eq!(*collected_a.lock().await, expected_a);
     }
 }

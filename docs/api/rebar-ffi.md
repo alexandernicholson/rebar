@@ -4,6 +4,23 @@
 
 ---
 
+## Cargo Features
+
+| Feature    | Default | Effect |
+|------------|---------|--------|
+| `mimalloc` | yes     | Installs [mimalloc](https://github.com/microsoft/mimalloc) as the Rust `#[global_allocator]`, built with local-dynamic TLS so the library can be loaded with `dlopen`. |
+
+In the shared library, mimalloc serves only the library's own Rust allocations: everything it allocates is freed by the library itself, so host programs (Go, Python, TypeScript, C) keep their own `malloc`.
+
+**Rust crates that depend on `rebar-ffi` as a library (`rlib`)** inherit that global allocator with default features: mimalloc becomes the allocator of the whole binary, and a binary that declares its own `#[global_allocator]` fails to compile. To keep your own allocator, or the system one, disable default features:
+
+```toml
+[dependencies]
+rebar-ffi = { path = "../rebar-ffi", default-features = false }
+```
+
+---
+
 ## Types
 
 ### RebarPid
@@ -76,6 +93,8 @@ All functions that return `i32` use the following error codes:
 | `-2` | `REBAR_ERR_SEND_FAILED` | Failed to deliver message        |
 | `-3` | `REBAR_ERR_NOT_FOUND`   | Name not found in registry       |
 | `-4` | `REBAR_ERR_INVALID_NAME`| Name bytes are not valid UTF-8   |
+| `-5` | `REBAR_ERR_INVALID_LEN` | A length exceeded `isize::MAX`, or a buffer pointer was null with a non-zero length |
+| `-6` | `REBAR_ERR_INTERNAL`    | A panic was caught at the FFI boundary |
 
 ---
 
@@ -263,9 +282,10 @@ int32_t rebar_spawn(
 - `REBAR_ERR_NULL_PTR` if `rt`, `callback`, or `pid_out` is null.
 
 **Notes:**
-- This call blocks until the process is spawned (it runs `block_on` internally).
-- The callback is invoked asynchronously within the Tokio runtime. It receives the process's own PID as its argument.
+- This call does not block: the process is registered and its task scheduled before the call returns, so it is safe to call from any thread, including from inside a process callback.
+- The callback is invoked asynchronously within the Tokio runtime, possibly before this call returns. It receives the process's own PID as its argument.
 - The spawned PID is written to `pid_out` regardless of when the callback executes.
+- If an error is returned, the callback is never invoked.
 
 **Example:**
 
@@ -281,6 +301,52 @@ int32_t rc = rebar_spawn(rt, my_process, &pid);
 if (rc != 0) {
     fprintf(stderr, "spawn failed: %d\n", rc);
 }
+```
+
+---
+
+#### `rebar_spawn_with_data`
+
+Spawn a new lightweight process whose callback also receives an opaque `user_data` value. Bindings use it to tell which of their actors a process runs (for example, a key into their own table) without global state.
+
+```c
+int32_t rebar_spawn_with_data(
+    rebar_runtime_t *rt,
+    void (*callback)(rebar_pid_t, uint64_t),
+    uint64_t user_data,
+    rebar_pid_t *pid_out
+);
+```
+
+**Parameters:**
+
+| Name        | Type                              | Description                                    |
+|-------------|-----------------------------------|------------------------------------------------|
+| `rt`        | `rebar_runtime_t*`                | Runtime in which to spawn the process          |
+| `callback`  | `void (*)(rebar_pid_t, uint64_t)` | Function invoked as the process body           |
+| `user_data` | `uint64_t`                        | Value passed to `callback` unchanged           |
+| `pid_out`   | `rebar_pid_t*`                    | Output: PID of the newly spawned process       |
+
+**Returns:** `REBAR_OK` (0) on success, or a negative error code.
+
+**Errors:**
+- `REBAR_ERR_NULL_PTR` if `rt`, `callback`, or `pid_out` is null.
+
+**Notes:**
+- Otherwise identical to `rebar_spawn`, including when the callback runs and the guarantee that it is never invoked if an error is returned.
+- rebar never interprets `user_data`; to pass a pointer, cast it through `uintptr_t`.
+
+**Example:**
+
+```c
+void my_actor(rebar_pid_t self, uint64_t actor_id) {
+    printf("actor %llu started: local=%llu\n",
+           (unsigned long long)actor_id,
+           (unsigned long long)self.local_id);
+}
+
+rebar_pid_t pid;
+int32_t rc = rebar_spawn_with_data(rt, my_actor, 42, &pid);
 ```
 
 ---
@@ -314,7 +380,7 @@ int32_t rebar_send(
 **Notes:**
 - The message data is cloned internally and serialized as a MessagePack binary value (`rmpv::Value::Binary`).
 - The caller retains ownership of `msg` and must still free it with `rebar_msg_free`.
-- This call blocks until the send completes.
+- The send is a synchronous enqueue into the destination mailbox; it never waits on the runtime, so it is cheap to call from any thread, including from inside a process callback.
 
 **Example:**
 
@@ -328,6 +394,52 @@ if (rc == REBAR_ERR_SEND_FAILED) {
 }
 
 rebar_msg_free(msg);
+```
+
+---
+
+#### `rebar_send_bytes`
+
+Send a byte buffer to a process identified by PID in a single call. This is the one-call equivalent of `rebar_msg_create` + `rebar_send` + `rebar_msg_free`: the payload is copied once, and the PID is passed as two scalars so bindings do not need to marshal a struct.
+
+```c
+int32_t rebar_send_bytes(
+    rebar_runtime_t *rt,
+    uint64_t node_id,
+    uint64_t local_id,
+    const uint8_t *data,
+    size_t len
+);
+```
+
+**Parameters:**
+
+| Name       | Type               | Description                                    |
+|------------|--------------------|------------------------------------------------|
+| `rt`       | `rebar_runtime_t*` | Runtime the process belongs to                 |
+| `node_id`  | `uint64_t`         | Node ID of the destination process             |
+| `local_id` | `uint64_t`         | Local ID of the destination process            |
+| `data`     | `const uint8_t*`   | Payload bytes (may be `NULL` when `len` is 0)  |
+| `len`      | `size_t`           | Number of bytes to send                        |
+
+**Returns:** `REBAR_OK` (0) on success, or a negative error code.
+
+**Errors:**
+- `REBAR_ERR_NULL_PTR` if `rt` is null.
+- `REBAR_ERR_INVALID_LEN` if `data` is null with a non-zero `len`, or `len` exceeds `isize::MAX`.
+- `REBAR_ERR_SEND_FAILED` if the destination process does not exist or its mailbox is closed.
+
+**Notes:**
+- The receiver observes the same `rmpv::Value::Binary` message as with `rebar_send`.
+- `data` is borrowed for the duration of the call; the caller retains ownership.
+- Like `rebar_send`, this never waits on the runtime.
+
+**Example:**
+
+```c
+const char *data = "ping";
+int32_t rc = rebar_send_bytes(rt, target_pid.node_id, target_pid.local_id,
+                              (const uint8_t *)data, 4);
 ```
 
 ---
@@ -467,11 +579,57 @@ rebar_msg_free(msg);
 
 ---
 
+#### `rebar_send_named_bytes`
+
+Send a byte buffer to a process by its registered name in a single call. This is the one-call equivalent of `rebar_msg_create` + `rebar_send_named` + `rebar_msg_free`, with one copy of the payload.
+
+```c
+int32_t rebar_send_named_bytes(
+    rebar_runtime_t *rt,
+    const uint8_t *name,
+    size_t name_len,
+    const uint8_t *data,
+    size_t len
+);
+```
+
+**Parameters:**
+
+| Name       | Type                | Description                                    |
+|------------|---------------------|------------------------------------------------|
+| `rt`       | `rebar_runtime_t*`  | Runtime owning the registry                    |
+| `name`     | `const uint8_t*`    | Name bytes (must be valid UTF-8)               |
+| `name_len` | `size_t`            | Length of the name in bytes                    |
+| `data`     | `const uint8_t*`    | Payload bytes (may be `NULL` when `len` is 0)  |
+| `len`      | `size_t`            | Number of bytes to send                        |
+
+**Returns:** `REBAR_OK` (0) on success, or a negative error code.
+
+**Errors:**
+- `REBAR_ERR_NULL_PTR` if `rt` or `name` is null.
+- `REBAR_ERR_INVALID_LEN` if `data` is null with a non-zero `len`, or a length exceeds `isize::MAX`.
+- `REBAR_ERR_INVALID_NAME` if the name bytes are not valid UTF-8.
+- `REBAR_ERR_NOT_FOUND` if no PID is registered under this name.
+- `REBAR_ERR_SEND_FAILED` if the resolved process is unreachable.
+
+**Notes:**
+- The name is resolved at send time, exactly as in `rebar_send_named`.
+- `name` and `data` are borrowed for the duration of the call.
+
+**Example:**
+
+```c
+int32_t rc = rebar_send_named_bytes(rt, (const uint8_t *)"worker", 6,
+                                    (const uint8_t *)"work-item", 9);
+```
+
+---
+
 ## Memory Ownership Rules
 
 ### Messages
 
-The caller who calls `rebar_msg_create` owns the returned pointer. It must be freed exactly once with `rebar_msg_free`. Passing a message to `rebar_send` or `rebar_send_named` does **not** transfer ownership -- the data is cloned internally and the caller must still free the message.
+The caller who calls `rebar_msg_create` owns the returned pointer. It must be freed exactly once with `rebar_msg_free`. Passing a message to `rebar_send` or `rebar_send_named` does **not** transfer ownership -- the data is cloned internally and the caller must still free the message. `rebar_send_bytes` and `rebar_send_named_bytes` take no message at all: they borrow the caller's buffer for the duration of the call and copy it once.
 
 ### Runtime
 
@@ -517,6 +675,8 @@ extern "C" {
 #define REBAR_ERR_SEND_FAILED -2
 #define REBAR_ERR_NOT_FOUND  -3
 #define REBAR_ERR_INVALID_NAME -4
+#define REBAR_ERR_INVALID_LEN  -5
+#define REBAR_ERR_INTERNAL     -6
 
 /* Types */
 typedef struct {
@@ -529,6 +689,7 @@ typedef struct rebar_runtime_t rebar_runtime_t;
 
 /* Callback type for spawned processes */
 typedef void (*rebar_process_fn)(rebar_pid_t);
+typedef void (*rebar_process_data_fn)(rebar_pid_t, uint64_t);
 
 /* Message API */
 rebar_msg_t *rebar_msg_create(const uint8_t *data, size_t len);
@@ -545,6 +706,11 @@ int32_t rebar_spawn(rebar_runtime_t *rt, rebar_process_fn callback,
                     rebar_pid_t *pid_out);
 int32_t rebar_send(rebar_runtime_t *rt, rebar_pid_t dest,
                    const rebar_msg_t *msg);
+int32_t rebar_spawn_with_data(rebar_runtime_t *rt,
+                              rebar_process_data_fn callback,
+                              uint64_t user_data, rebar_pid_t *pid_out);
+int32_t rebar_send_bytes(rebar_runtime_t *rt, uint64_t node_id,
+                         uint64_t local_id, const uint8_t *data, size_t len);
 
 /* Registry API */
 int32_t rebar_register(rebar_runtime_t *rt, const uint8_t *name,
@@ -553,6 +719,9 @@ int32_t rebar_whereis(rebar_runtime_t *rt, const uint8_t *name,
                       size_t name_len, rebar_pid_t *pid_out);
 int32_t rebar_send_named(rebar_runtime_t *rt, const uint8_t *name,
                          size_t name_len, const rebar_msg_t *msg);
+int32_t rebar_send_named_bytes(rebar_runtime_t *rt, const uint8_t *name,
+                               size_t name_len, const uint8_t *data,
+                               size_t len);
 
 #ifdef __cplusplus
 }

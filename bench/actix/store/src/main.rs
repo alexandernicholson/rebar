@@ -5,6 +5,11 @@ use bench_actix_common::{StoreResponse, StoreValue};
 use dashmap::DashMap;
 use tracing::info;
 
+// Same allocator as the rebar bench servers, so the comparison stays like
+// for like.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct AppState {
     store: DashMap<String, String>,
 }

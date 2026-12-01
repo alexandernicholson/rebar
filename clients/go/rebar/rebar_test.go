@@ -1,7 +1,9 @@
 package rebar
 
 import (
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestNewRuntime(t *testing.T) {
@@ -110,5 +112,49 @@ func TestSpawnActor(t *testing.T) {
 	}
 	if pid.NodeID != 1 || pid.LocalID == 0 {
 		t.Fatalf("unexpected PID: %+v", pid)
+	}
+}
+
+type startProbe struct {
+	starts chan struct{}
+}
+
+func (a *startProbe) HandleMessage(ctx *Context, msg *Msg) {
+	a.starts <- struct{}{}
+}
+
+// Concurrent SpawnActor calls must each start their own actor exactly once.
+func TestConcurrentSpawnActorStartsEachActor(t *testing.T) {
+	rt, err := NewRuntime(1)
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer rt.Close()
+
+	const n = 100
+	probes := make([]*startProbe, n)
+	var wg sync.WaitGroup
+	for i := range probes {
+		probes[i] = &startProbe{starts: make(chan struct{}, n)}
+		wg.Add(1)
+		go func(p *startProbe) {
+			defer wg.Done()
+			if _, err := rt.SpawnActor(p); err != nil {
+				t.Error(err)
+			}
+		}(probes[i])
+	}
+	wg.Wait()
+	for i, p := range probes {
+		select {
+		case <-p.starts:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("actor %d never started", i)
+		}
+	}
+	for i, p := range probes {
+		if len(p.starts) != 0 {
+			t.Fatalf("actor %d started more than once", i)
+		}
 	}
 }

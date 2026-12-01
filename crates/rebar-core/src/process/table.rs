@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use dashmap::mapref::one::Ref;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use tokio::task::AbortHandle;
 #[cfg(feature = "tracing")]
 use tracing::instrument;
 
@@ -73,7 +74,16 @@ pub struct ProcessTable {
     /// Monitor ref -> (watcher, target), for demonitor.
     monitor_index: DashMap<MonitorRef, (ProcessId, ProcessId), FxBuildHasher>,
     /// Hooks invoked with the PID of every exiting process (pg cleanup, etc.).
-    exit_hooks: RwLock<Vec<ExitHook>>,
+    ///
+    /// Copy-on-write, so an exit clones one `Arc` rather than the hook list.
+    exit_hooks: RwLock<Arc<[ExitHook]>>,
+    /// Set once any exit hook is registered; until then exits skip the lock.
+    has_exit_hooks: AtomicBool,
+    /// Tasks aborted when their owner exits (e.g. owned interval timers):
+    /// owner -> registration id -> abort handle once bound.
+    owned_tasks: DashMap<ProcessId, FxHashMap<u64, Option<AbortHandle>>, FxBuildHasher>,
+    /// Source of owned-task registration ids.
+    next_owned_task: AtomicU64,
 }
 
 impl ProcessTable {
@@ -89,7 +99,10 @@ impl ProcessTable {
             monitors_by_target: DashMap::with_hasher(FxBuildHasher),
             monitors_by_watcher: DashMap::with_hasher(FxBuildHasher),
             monitor_index: DashMap::with_hasher(FxBuildHasher),
-            exit_hooks: RwLock::new(Vec::new()),
+            exit_hooks: RwLock::new(Arc::from([])),
+            has_exit_hooks: AtomicBool::new(false),
+            owned_tasks: DashMap::with_hasher(FxBuildHasher),
+            next_owned_task: AtomicU64::new(0),
         }
     }
 
@@ -107,7 +120,10 @@ impl ProcessTable {
             monitors_by_target: DashMap::with_hasher(FxBuildHasher),
             monitors_by_watcher: DashMap::with_hasher(FxBuildHasher),
             monitor_index: DashMap::with_hasher(FxBuildHasher),
-            exit_hooks: RwLock::new(Vec::new()),
+            exit_hooks: RwLock::new(Arc::from([])),
+            has_exit_hooks: AtomicBool::new(false),
+            owned_tasks: DashMap::with_hasher(FxBuildHasher),
+            next_owned_task: AtomicU64::new(0),
         }
     }
 
@@ -362,15 +378,64 @@ impl ProcessTable {
     /// Exit hooks are run inside a panic-isolating boundary, so the lock is
     /// never poisoned by a misbehaving hook.
     pub fn add_exit_hook(&self, hook: impl Fn(ProcessId) + Send + Sync + 'static) {
-        self.exit_hooks
+        let hook: ExitHook = Arc::new(hook);
+        let mut hooks = self
+            .exit_hooks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::new(hook));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *hooks = hooks.iter().cloned().chain(std::iter::once(hook)).collect();
+        drop(hooks);
+        self.has_exit_hooks.store(true, Ordering::Release);
+    }
+
+    /// Reserve a registration for a task to abort when `owner` exits.
+    ///
+    /// Call before spawning the task and give it the returned id: the task
+    /// calls [`release_owned_task`](Self::release_owned_task) when it ends, and
+    /// the spawner hands over its abort handle with
+    /// [`bind_owned_task`](Self::bind_owned_task). Reserving first guarantees
+    /// the release never runs before the registration exists.
+    pub(crate) fn reserve_owned_task(&self, owner: ProcessId) -> u64 {
+        let id = self.next_owned_task.fetch_add(1, Ordering::Relaxed);
+        self.owned_tasks.entry(owner).or_default().insert(id, None);
+        id
+    }
+
+    /// Attach the abort handle of a task reserved with
+    /// [`reserve_owned_task`](Self::reserve_owned_task).
+    ///
+    /// If the registration is already gone, because the owner exited in the
+    /// meantime or the task already ended, the task is aborted instead.
+    pub(crate) fn bind_owned_task(&self, owner: ProcessId, id: u64, abort: AbortHandle) {
+        if let Some(mut tasks) = self.owned_tasks.get_mut(&owner)
+            && let Some(slot) = tasks.get_mut(&id)
+        {
+            *slot = Some(abort);
+        } else {
+            abort.abort();
+        }
+    }
+
+    /// Drop the registration of an owned task. The task calls this when it
+    /// ends: on its own, by cancellation, or aborted by its owner's exit.
+    pub(crate) fn release_owned_task(&self, owner: ProcessId, id: u64) {
+        if let Entry::Occupied(mut tasks) = self.owned_tasks.entry(owner) {
+            tasks.get_mut().remove(&id);
+            if tasks.get().is_empty() {
+                tasks.remove();
+            }
+        }
+    }
+
+    /// Number of owned-task registrations held across all owners.
+    #[cfg(test)]
+    pub(crate) fn owned_task_count(&self) -> usize {
+        self.owned_tasks.iter().map(|tasks| tasks.len()).sum()
     }
 
     /// Remove a process and run all death-time cleanup: unregister its
     /// names, deliver `DOWN` messages to its monitors, drop monitors it
-    /// held on others, and invoke exit hooks.
+    /// held on others, abort the tasks it owns, and invoke exit hooks.
     ///
     /// This is the runtime's canonical exit path; [`remove`](Self::remove)
     /// only removes the table entry and must not be used to retire a live
@@ -413,17 +478,27 @@ impl ProcessTable {
             }
         }
 
-        let hooks: Vec<ExitHook> = self
-            .exit_hooks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for hook in hooks {
-            // Isolate hook panics: one bad hook must neither abort cleanup of
-            // the remaining hooks nor — since cleanup runs inside a `Drop`
-            // during a process's own panic unwind — trigger a double-panic
-            // that aborts the whole node.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(pid)));
+        // Abort tasks bound to this process's lifetime (owned timers).
+        if let Some((_, tasks)) = self.owned_tasks.remove(&pid) {
+            for abort in tasks.into_values().flatten() {
+                abort.abort();
+            }
+        }
+
+        if self.has_exit_hooks.load(Ordering::Acquire) {
+            let hooks = Arc::clone(
+                &self
+                    .exit_hooks
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for hook in hooks.iter() {
+                // Isolate hook panics: one bad hook must neither abort cleanup
+                // of the remaining hooks nor — since cleanup runs inside a
+                // `Drop` during a process's own panic unwind — trigger a
+                // double-panic that aborts the whole node.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(pid)));
+            }
         }
 
         Some(removed)
@@ -537,6 +612,19 @@ mod tests {
         let (pid2, _rx2) = live_process(&table);
         table.add_exit_hook(|_pid| {});
         table.cleanup_process(pid2);
+    }
+
+    #[tokio::test]
+    async fn owned_task_bound_after_owner_exit_is_aborted() {
+        let table = ProcessTable::new(1);
+        let (owner, _rx) = live_process(&table);
+        let id = table.reserve_owned_task(owner);
+        // The owner exits between reservation and binding.
+        table.cleanup_process(owner);
+        let task = tokio::spawn(std::future::pending::<()>());
+        table.bind_owned_task(owner, id, task.abort_handle());
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(table.owned_task_count(), 0);
     }
 
     #[test]

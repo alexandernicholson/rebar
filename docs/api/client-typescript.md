@@ -245,7 +245,7 @@ close(): void
 **Notes:**
 - All spawned processes are stopped when the runtime is freed.
 - The name registry is destroyed along with the runtime.
-- All `Deno.UnsafeCallback` objects created by `spawnActor` are also closed.
+- The `Deno.UnsafeCallback` that `spawnActor` uses is closed, and actors whose process never started are dropped.
 - Also called automatically by `[Symbol.dispose]()`.
 
 ---
@@ -291,7 +291,7 @@ send(dest: Pid, data: Uint8Array): void
 
 **Notes:**
 - The data is copied into Rust-owned memory. The caller retains ownership of the `Uint8Array`.
-- The underlying C message is created and freed within the same call (via a `try`/`finally` block).
+- The send is a single FFI call (`rebar_send_bytes`); no intermediate C message is created.
 
 **Example:**
 
@@ -426,8 +426,8 @@ spawnActor(actor: Actor): Pid
 **Returns:** The `Pid` of the newly spawned process.
 
 **Notes:**
-- The runtime keeps a reference to the `Deno.UnsafeCallback` to prevent garbage collection. All callbacks are closed when the runtime is closed.
-- The startup call (`msg === null`) executes synchronously during spawn.
+- All spawns of a runtime share one `Deno.UnsafeCallback`, created on first use and closed when the runtime is closed. The actor is held only until its process starts.
+- The startup call (`msg === null`) runs asynchronously: Deno delivers the callback from a runtime worker thread through the event loop, after `spawnActor` returns.
 
 **Example:**
 
@@ -597,15 +597,15 @@ The caller who creates a `Runtime` owns it and must free it with `close()`. The 
 // runtime is freed here
 ```
 
-`close` is idempotent -- calling it multiple times is safe. The runtime also cleans up all `Deno.UnsafeCallback` objects created by `spawnActor`.
+`close` is idempotent -- calling it multiple times is safe. The runtime also closes the `Deno.UnsafeCallback` it uses for `spawnActor`.
 
 ### Messages
 
-Messages are created from `Uint8Array` values. The FFI layer copies the data into a C-side message, sends it, and frees the C message within the same method call (via a `try`/`finally` block). The caller's `Uint8Array` is never modified.
+Messages are created from `Uint8Array` values. Each send is a single FFI call (`rebar_send_bytes` / `rebar_send_named_bytes`) that borrows the array's bytes for the duration of the call; the Rust side copies them once into the message. The caller's `Uint8Array` is never modified.
 
 ### Actors
 
-When you call `spawnActor`, a `Deno.UnsafeCallback` is created and stored in the runtime's internal `callbacks` array. This prevents the callback from being garbage collected while the runtime is alive. The actor object itself is captured by the callback closure. All callbacks are closed when the runtime is closed.
+Each runtime creates one `Deno.UnsafeCallback` (a trampoline) on its first `spawnActor` call and keeps it until the runtime is closed. `spawnActor` records the actor in a map of not-yet-started actors under a key that is passed through `rebar_spawn_with_data`; when the process starts, the trampoline removes the actor from the map and calls its `handleMessage`. The runtime therefore keeps no reference to an actor once its process has started, and `close` drops any actor whose process never started.
 
 ### Thread Safety
 

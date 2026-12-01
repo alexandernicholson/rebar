@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::process::mailbox::Mailbox;
-use crate::process::table::ProcessHandle;
+use crate::process::table::{ProcessHandle, ProcessTable};
 use crate::process::{ExitReason, ProcessId};
 use crate::runtime::Runtime;
 
@@ -277,14 +277,22 @@ pub async fn spawn_stage_with_dispatcher<S: GenStage, D: Dispatcher>(
     // handles are dropped, the channel closes and the loop terminates.
     let weak_tx = cmd_tx.downgrade();
     tokio::spawn(async move {
-        let inner = tokio::spawn(async move {
-            run_stage_loop(stage_impl, dispatcher, cmd_rx, weak_tx, mailbox_rx).await;
-        });
-        let _ = inner.await;
         // Route death through the canonical cleanup path so monitors get
         // DOWN, registered names are released, and exit hooks run — `remove`
-        // alone would leak all of that.
-        table.cleanup_process(pid);
+        // alone would leak all of that. A drop guard runs it however this task
+        // ends: tokio also drops the future of a panicking or cancelled task,
+        // so no second task is needed to await this one.
+        struct CleanupGuard {
+            table: Arc<ProcessTable>,
+            pid: ProcessId,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                self.table.cleanup_process(self.pid);
+            }
+        }
+        let _guard = CleanupGuard { table, pid };
+        run_stage_loop(stage_impl, dispatcher, cmd_rx, weak_tx, mailbox_rx).await;
     });
 
     GenStageRef { pid, cmd_tx }
@@ -301,7 +309,9 @@ struct LoopState<D> {
     upstreams: HashMap<SubscriptionTag, UpstreamSubscription>,
     downstreams: HashMap<SubscriptionTag, DownstreamSubscription>,
     consumer_demands: Vec<ConsumerDemand>,
-    event_buffer: Vec<rmpv::Value>,
+    /// Buffered events awaiting demand. A `VecDeque` so consuming a prefix is
+    /// O(prefix) instead of shifting the whole backlog on every ask.
+    event_buffer: VecDeque<rmpv::Value>,
     stage_type: StageType,
 }
 
@@ -312,7 +322,7 @@ impl<D: Dispatcher> LoopState<D> {
             upstreams: HashMap::new(),
             downstreams: HashMap::new(),
             consumer_demands: Vec::new(),
-            event_buffer: Vec::new(),
+            event_buffer: VecDeque::new(),
             stage_type,
         }
     }
@@ -344,6 +354,57 @@ impl<D: Dispatcher> LoopState<D> {
             .iter()
             .map(|cd| cd.pending_demand)
             .sum()
+    }
+
+    /// Offer buffered events to the dispatcher, head first, and deliver what
+    /// it places.
+    ///
+    /// The first offer is capped at the total downstream demand, which is all a
+    /// demand-respecting dispatcher can place: passing the whole buffer made
+    /// every ask O(backlog), so draining a large backlog in demand-sized steps
+    /// was quadratic. A dispatcher that does not place a prefix (one routing
+    /// by key may leave the head for a subscriber without demand) is offered
+    /// twice as much each round, up to what was buffered, while demand
+    /// remains, so a subscriber with demand is not stalled behind events it
+    /// cannot take.
+    ///
+    /// Returns the downstream tags whose delivery channel was found closed.
+    fn drain_buffer(&mut self) -> Vec<SubscriptionTag> {
+        let buffered = self.event_buffer.len();
+        let mut window = buffered.min(self.total_downstream_demand());
+        if window == 0 {
+            return Vec::new();
+        }
+        let places_prefix = self.dispatcher.places_prefix();
+        let mut deliveries = Vec::new();
+        loop {
+            let len = self.event_buffer.len();
+            let head: Vec<rmpv::Value> = self.event_buffer.drain(..window.min(len)).collect();
+            let DispatchResult {
+                deliveries: placed,
+                leftover,
+            } = self.dispatcher.dispatch(head, &mut self.consumer_demands);
+            if deliveries.is_empty() {
+                deliveries = placed;
+            } else {
+                deliveries.extend(placed);
+            }
+            // Undispatched events came off the head: restore them there, in order.
+            for event in leftover.into_iter().rev() {
+                self.event_buffer.push_front(event);
+            }
+            if places_prefix
+                || window >= len
+                || window == buffered
+                || self.total_downstream_demand() == 0
+            {
+                break;
+            }
+            window = buffered.min(window.saturating_mul(2));
+        }
+        let (undelivered, dead) = deliver_events(&self.downstreams, deliveries);
+        self.buffer_leftover(undelivered);
+        dead
     }
 
     /// Dispatch events through the dispatcher and buffer leftovers.
@@ -405,6 +466,7 @@ async fn run_stage_loop<S: GenStage, D: Dispatcher>(
         // Drain the routing mailbox so it never grows unbounded. The stage
         // exposes no `handle_info`, so inbound mailbox messages are discarded;
         // this just keeps the mailbox empty while the PID stays addressable.
+        // `try_recv` never parks the thread on a send still in progress.
         while mailbox_rx.try_recv().is_some() {}
 
         let Some(cmd) = cmd_rx.recv().await else {
@@ -712,20 +774,9 @@ async fn handle_ask_demand<S: GenStage, D: Dispatcher>(
         cd.pending_demand += demand;
     }
 
-    // Try to drain the buffer first
-    if !ls.event_buffer.is_empty() {
-        let buffered = std::mem::take(&mut ls.event_buffer);
-        let DispatchResult {
-            deliveries,
-            leftover,
-        } = ls
-            .dispatcher
-            .dispatch(buffered, &mut ls.consumer_demands);
-        ls.event_buffer = leftover;
-        let (undelivered, dead) = deliver_events(&ls.downstreams, deliveries);
-        ls.buffer_leftover(undelivered);
-        cleanup_dead_downstreams(stage_impl, user_state, ls, dead).await;
-    }
+    // Drain the buffer first.
+    let dead = ls.drain_buffer();
+    cleanup_dead_downstreams(stage_impl, user_state, ls, dead).await;
 
     // After draining the buffer, ask the user's producer callback only for the
     // demand *increment* from this command (not the cumulative outstanding

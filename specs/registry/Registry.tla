@@ -1,19 +1,22 @@
 ------------------------------- MODULE Registry -------------------------------
 \* OR-Set global name registry model.
 \*
-\* Models crates/rebar-cluster/src/registry/orset.rs at SHA 891ac55:
-\*   Registry::register            :181      Register(n)
-\*   Registry::lookup              :202      LookupWinner, post-insert lookup
-\*   Registry::unregister          :216      Unregister(n)
-\*   Registry::tombstone           :93-114   CapAdd (retained tombstones)
-\*   Registry::enforce_tombstone_cap :136-149 CapAdd (oldest-first eviction)
-\*   Registry::reap_tag            :117-134  ApplyRemove (reap by tag)
-\*   Registry::merge_delta Add     :305-338  ApplyAdd (tombstone check :307,
-\*                                           conflict :312-316, idempotent
-\*                                           :318-321, NameConflict :322-337)
-\*   Registry::merge_delta Remove  :339-344  ApplyRemove
-\*   Registry::lww_cmp             :350-354  LwwGt
-\*   Registry::generate_deltas     :369-387  SendAdd/SendRemove, SyncAll
+\* Models crates/rebar-cluster/src/registry/orset.rs (semantics unchanged
+\* since SHA 891ac55; line numbers refer to the current file):
+\*   Registry::register            :273      Register(n)
+\*   Registry::lookup              :290      LookupWinner, post-insert lookup
+\*   Registry::unregister          :304      Unregister(n)
+\*   Registry::tombstone           :125-144  CapAdd (retained tombstones)
+\*   Registry::enforce_tombstone_cap :212-219 CapAdd (oldest-first eviction)
+\*   Registry::reap_tag            :188-198  ApplyRemove (reap by tag, via the
+\*                                           tag_names index kept by
+\*                                           insert_live/unindex_tag :147-185)
+\*   Registry::merge_delta Add     :377-412  ApplyAdd (tombstone check :379,
+\*                                           idempotent :382-386, conflict
+\*                                           :390-393, NameConflict :395-411)
+\*   Registry::merge_delta Remove  :413-418  ApplyRemove
+\*   Registry::lww_cmp             :424-428  LwwGt
+\*   Registry::generate_deltas     :443-462  SendAdd/SendRemove, SyncAll
 \* Not modeled: remove_by_pid/remove_by_node (unregister-shaped tombstoning
 \* by filter), expire_tombstones (v2), more than one name, take_conflicts
 \* (draining records does not affect entries or tombstones).

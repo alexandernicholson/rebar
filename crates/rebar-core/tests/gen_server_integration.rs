@@ -260,10 +260,10 @@ async fn dying_gen_server_fires_monitor_down() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression: call() must time out on a backed-up send, not just the reply
-// (fix #3). A suspended server stops servicing its bounded call channel, so a
-// caller that fills the channel must get CallError::Timeout from the
-// `call_tx.send().await` rather than hanging forever.
+// Regression: call() against a suspended, backed-up server must return
+// CallError::Timeout rather than hang (fix #3). Calls and casts now share one
+// unbounded request queue, so enqueueing never waits and the whole budget
+// covers the reply; a deep backlog of unserviced calls must still not hang.
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn call_to_suspended_server_times_out_on_full_channel() {
@@ -276,8 +276,8 @@ async fn call_to_suspended_server_times_out_on_full_channel() {
         .await
         .expect("suspend acknowledged");
 
-    // Saturate the bounded call channel (capacity 64) plus a generous margin so
-    // a subsequent send has no buffer slot and would block indefinitely.
+    // Queue a deep backlog of calls the suspended server will not service
+    // (well past the 64-slot bound the old dedicated call channel had).
     let mut fillers = Vec::new();
     for _ in 0..256 {
         let s = server.clone();
@@ -286,10 +286,11 @@ async fn call_to_suspended_server_times_out_on_full_channel() {
         }));
     }
 
-    // Give the filler tasks a chance to occupy the channel buffer.
+    // Give the filler tasks a chance to enqueue their calls.
     tokio::task::yield_now().await;
 
-    // This call cannot even enqueue within the budget -> Timeout, not a hang.
+    // Queued behind the backlog on a suspended server, this call's reply cannot
+    // arrive within the budget -> Timeout, not a hang.
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         server.call(CounterCall::Get, Duration::from_millis(50)),

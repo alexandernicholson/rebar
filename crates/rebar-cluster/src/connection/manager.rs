@@ -1,11 +1,42 @@
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
 use crate::protocol::Frame;
-use crate::transport::TransportConnection;
+use crate::transport::{TransportConnection, TransportError};
+
+/// Timeout for a single transport connect attempt.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a routed frame waits for an idle peer's writer to confirm the
+/// write before it is reported as accepted-but-queued. A peer that stops
+/// draining its socket then only stalls the caller for this long once: the
+/// writer stays busy, so subsequent routes enqueue without waiting.
+const ROUTE_ACK_TIMEOUT: Duration = Duration::from_millis(10);
+/// How long a route waits for queue capacity while the peer's writer is merely
+/// busy. Once this times out the peer is marked stalled and later routes fail
+/// fast with `Backlogged` until the writer completes another batch.
+const ENQUEUE_TIMEOUT: Duration = Duration::from_millis(10);
+/// Upper bound on the polite close handshake before the writer is aborted.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames buffered per peer before routing reports backpressure.
+const PEER_QUEUE_CAPACITY: usize = 256;
+/// Frames coalesced into one `send_batch` call by a peer writer.
+const PEER_BATCH_SIZE: usize = 64;
 
 /// Errors from the `ConnectionManager`.
+///
+/// Non-exhaustive: match with a wildcard arm. New error kinds can be added
+/// without a breaking release (for example [`Self::Backlogged`], added for
+/// per-peer backpressure).
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
     #[error("transport error: {0}")]
@@ -16,6 +47,11 @@ pub enum ConnectionError {
     AlreadyConnected(u64),
     #[error("gave up reconnecting to node: {0}")]
     GaveUp(u64),
+    /// The peer's bounded outbound queue is full: the peer is connected but
+    /// not draining fast enough. Backpressure is per peer, so other peers are
+    /// unaffected. The frame was not accepted.
+    #[error("outbound queue full for node: {0}")]
+    Backlogged(u64),
 }
 
 /// Events emitted by the `ConnectionManager`.
@@ -85,27 +121,123 @@ pub trait TransportConnector: Send + Sync {
 /// - Connection lifecycle (connect, disconnect, route)
 /// - Event-driven connection management (`on_node_discovered`, `on_connection_lost`)
 /// - Reconnection with exponential backoff
+///
+/// Each peer is served by its own writer task fed by a bounded queue, so a
+/// slow, stuck, or unreachable peer cannot block traffic to any other peer.
+/// Routing never awaits the socket write inline: it enqueues and only waits a
+/// short bounded time for an idle writer to confirm.
 pub struct ConnectionManager {
-    connections: HashMap<u64, Box<dyn TransportConnection>>,
+    peers: HashMap<u64, Peer>,
     addresses: HashMap<u64, SocketAddr>,
-    connector: Box<dyn TransportConnector>,
+    connector: Arc<dyn TransportConnector>,
     reconnect_policy: ReconnectPolicy,
     events: Vec<ConnectionEvent>,
     reconnect_attempts: HashMap<u64, u32>,
+}
+
+/// Shared state between the manager and one peer's writer task.
+struct PeerState {
+    /// Whether the writer currently holds a live transport connection.
+    connected: AtomicBool,
+    /// Whether the writer is inside `send`. Used by `route` to decide whether
+    /// waiting for the write would be worthwhile.
+    busy: AtomicBool,
+    /// Monotonic sequence assigned to queued frames.
+    next_seq: AtomicU64,
+    /// Set when a route times out waiting for queue capacity; cleared by the
+    /// writer after a successful batch. Lets a genuinely stuck peer fail fast
+    /// instead of making every frame wait out the enqueue timeout.
+    stalled: AtomicBool,
+    /// Highest sequence the writer has taken off the queue, signalled before
+    /// the transport write starts; watched by `route_owned` so forwarding never
+    /// waits on socket I/O.
+    started: watch::Sender<u64>,
+    /// Highest sequence the writer has finished sending; watched by
+    /// `route_owned_settled` for drain accounting.
+    written: watch::Sender<u64>,
+}
+
+impl PeerState {
+    fn new(connected: bool) -> Self {
+        let (started, _) = watch::channel(0);
+        let (written, _) = watch::channel(0);
+        Self {
+            connected: AtomicBool::new(connected),
+            busy: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+            next_seq: AtomicU64::new(0),
+            started,
+            written,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Mark the peer dead and release any `route` callers waiting on it.
+    fn mark_down(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.started.send_replace(u64::MAX);
+        self.written.send_replace(u64::MAX);
+    }
+
+    /// Mark the peer live on a fresh connection. The write marker is reset so
+    /// `route` waits for an actual write on the new connection rather than
+    /// seeing the previous connection's terminal marker.
+    fn mark_up(&self) {
+        self.started.send_replace(0);
+        self.written.send_replace(0);
+        self.stalled.store(false, Ordering::Release);
+        self.connected.store(true, Ordering::Release);
+    }
+}
+
+/// Work handed to a peer's writer task.
+enum PeerCommand {
+    Frame { frame: Frame, seq: u64 },
+    Close { ack: Option<oneshot::Sender<()>> },
+}
+
+/// A peer's writer task: bounded queue, shared state, and task handle.
+struct Peer {
+    tx: mpsc::Sender<PeerCommand>,
+    state: Arc<PeerState>,
+    join: JoinHandle<()>,
+    addr: SocketAddr,
+}
+
+/// A connected peer resolved for enqueueing.
+struct PreparedEnqueue {
+    was_idle: bool,
+    seq: u64,
+    state: Arc<PeerState>,
+    tx: mpsc::Sender<PeerCommand>,
+}
+
+/// A reserved queue slot plus the route metadata.
+struct ReservedEnqueue {
+    was_idle: bool,
+    seq: u64,
+    state: Arc<PeerState>,
+    permit: mpsc::OwnedPermit<PeerCommand>,
+}
+
+/// Why a writer stopped serving a connection.
+enum ServeOutcome {
+    /// Explicit close command; the connection has been closed and acked.
+    Closed,
+    /// The transport failed; the caller closes the connection.
+    Failed,
+    /// The manager dropped the queue; the caller closes the connection.
+    Abandoned,
 }
 
 impl ConnectionManager {
     /// Create a new `ConnectionManager` with the given transport connector.
     #[must_use]
     pub fn new(connector: Box<dyn TransportConnector>) -> Self {
-        Self {
-            connections: HashMap::new(),
-            addresses: HashMap::new(),
-            connector,
-            reconnect_policy: ReconnectPolicy::default(),
-            events: Vec::new(),
-            reconnect_attempts: HashMap::new(),
-        }
+        Self::with_reconnect_policy(connector, ReconnectPolicy::default())
     }
 
     /// Create a new `ConnectionManager` with a custom reconnect policy.
@@ -115,9 +247,9 @@ impl ConnectionManager {
         policy: ReconnectPolicy,
     ) -> Self {
         Self {
-            connections: HashMap::new(),
+            peers: HashMap::new(),
             addresses: HashMap::new(),
-            connector,
+            connector: Arc::from(connector),
             reconnect_policy: policy,
             events: Vec::new(),
             reconnect_attempts: HashMap::new(),
@@ -126,16 +258,57 @@ impl ConnectionManager {
 
     /// Establish a connection to a node at the given address.
     ///
+    /// The connect attempt is bounded by an internal timeout. On success a
+    /// dedicated writer task serves the peer; outbound frames are queued and
+    /// never written inline by the caller.
+    ///
     /// # Errors
     ///
-    /// Returns `ConnectionError::Transport` if the underlying transport
-    /// fails to connect.
+    /// Returns `ConnectionError::Transport` if the underlying transport fails
+    /// to connect or the attempt times out.
     pub async fn connect(&mut self, node_id: u64, addr: SocketAddr) -> Result<(), ConnectionError> {
-        let conn = self.connector.connect(addr).await?;
-        self.connections.insert(node_id, conn);
+        self.install_connection(node_id, addr).await
+    }
+
+    async fn install_connection(
+        &mut self,
+        node_id: u64,
+        addr: SocketAddr,
+    ) -> Result<(), ConnectionError> {
+        let conn = connect_with_timeout(&self.connector, addr).await?;
+        self.replace_peer(node_id, addr, conn).await;
+        Ok(())
+    }
+
+    async fn replace_peer(
+        &mut self,
+        node_id: u64,
+        addr: SocketAddr,
+        conn: Box<dyn TransportConnection>,
+    ) {
+        if let Some(old) = self.peers.remove(&node_id) {
+            if old.state.is_connected() {
+                close_peer(old).await;
+            } else {
+                // A pending background dial has no live connection to close;
+                // abort it instead of waiting out the close handshake.
+                discard_peer(&old);
+            }
+        }
+        let (tx, rx) = mpsc::channel(PEER_QUEUE_CAPACITY);
+        let state = Arc::new(PeerState::new(true));
+        let join = tokio::spawn(run_peer_writer(conn, rx, Arc::clone(&state)));
+        self.peers.insert(
+            node_id,
+            Peer {
+                tx,
+                state,
+                join,
+                addr,
+            },
+        );
         self.addresses.insert(node_id, addr);
         self.reconnect_attempts.remove(&node_id);
-        Ok(())
     }
 
     /// Disconnect from a node, closing the connection.
@@ -145,8 +318,12 @@ impl ConnectionManager {
     /// Currently infallible; the `Result` is reserved for future transport
     /// close errors.
     pub async fn disconnect(&mut self, node_id: u64) -> Result<(), ConnectionError> {
-        if let Some(mut conn) = self.connections.remove(&node_id) {
-            let _ = conn.close().await;
+        if let Some(peer) = self.peers.remove(&node_id) {
+            if peer.state.is_connected() {
+                close_peer(peer).await;
+            } else {
+                discard_peer(&peer);
+            }
         }
         self.addresses.remove(&node_id);
         self.reconnect_attempts.remove(&node_id);
@@ -155,29 +332,221 @@ impl ConnectionManager {
 
     /// Route a frame to a connected node.
     ///
+    /// The frame is cloned into the peer's bounded queue because the queue is
+    /// owned by the peer's writer task; the copy is made only after queue
+    /// capacity has been reserved, so rejected attempts cost no payload copy.
+    /// Callers that already own the frame should use [`Self::route_owned`] to
+    /// move it instead.
+    ///
+    /// If the queue is momentarily full the call waits up to a bounded timeout
+    /// for capacity, then reports `Backlogged`; once a wait times out the peer
+    /// is marked stalled and later calls fail fast until the writer makes
+    /// progress. Routing never awaits a connect or the socket write.
+    ///
     /// # Errors
     ///
-    /// Returns `ConnectionError::UnknownNode` if the node is not connected,
-    /// or `ConnectionError::Transport` if sending the frame fails.
+    /// Returns `ConnectionError::UnknownNode` if the node is not connected, or
+    /// `ConnectionError::Backlogged` if the peer's bounded queue stayed full.
     pub async fn route(&mut self, node_id: u64, frame: &Frame) -> Result<(), ConnectionError> {
-        let conn = self
-            .connections
-            .get_mut(&node_id)
-            .ok_or(ConnectionError::UnknownNode(node_id))?;
-        conn.send(frame).await?;
+        let reserved = self.reserve_enqueue(node_id).await?;
+        reserved.permit.send(PeerCommand::Frame {
+            frame: frame.clone(),
+            seq: reserved.seq,
+        });
+        if reserved.was_idle {
+            wait_for_marker(&reserved.state.started, reserved.seq).await;
+        }
         Ok(())
+    }
+
+    /// Route an owned frame to a connected node, moving the payload into the
+    /// peer's queue instead of deep-copying it.
+    ///
+    /// Waits at most the internal acknowledgement timeout for an idle writer
+    /// to *dequeue* the frame; it never waits for the transport write. A busy
+    /// writer (for example, one blocked on a peer that stopped reading) is not
+    /// waited on, so one stuck peer cannot stall routing to other peers. The
+    /// frame is therefore accepted, not necessarily on the wire, when this
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::route`].
+    pub async fn route_owned(&mut self, node_id: u64, frame: Frame) -> Result<(), ConnectionError> {
+        let reserved = self.reserve_enqueue(node_id).await?;
+        reserved.permit.send(PeerCommand::Frame {
+            frame,
+            seq: reserved.seq,
+        });
+        if reserved.was_idle {
+            wait_for_marker(&reserved.state.started, reserved.seq).await;
+        }
+        Ok(())
+    }
+
+    /// Route an owned frame and, if the writer is idle, wait (bounded) for the
+    /// transport write to complete.
+    ///
+    /// Drain uses this so in-flight deliveries are accounted against its
+    /// budget. Not part of the public API.
+    pub(crate) async fn route_owned_settled(
+        &self,
+        node_id: u64,
+        frame: Frame,
+    ) -> Result<(), ConnectionError> {
+        let reserved = self.reserve_enqueue(node_id).await?;
+        reserved.permit.send(PeerCommand::Frame {
+            frame,
+            seq: reserved.seq,
+        });
+        if reserved.was_idle {
+            wait_for_marker(&reserved.state.written, reserved.seq).await;
+        }
+        Ok(())
+    }
+
+    /// Enqueue a frame without awaiting any confirmation.
+    ///
+    /// This is the non-blocking primitive SWIM uses: a probe frame to a peer
+    /// that is not connected (or whose queue is full) is dropped immediately
+    /// rather than stalling the failure detector; an unanswered probe already
+    /// counts as a nack.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConnectionError::UnknownNode` if the node is not connected, or
+    /// `ConnectionError::Backlogged` if the per-peer queue is full.
+    pub fn try_route(&self, node_id: u64, frame: Frame) -> Result<(), ConnectionError> {
+        self.enqueue_frame(node_id, frame).map(|_| ())
+    }
+
+    /// Resolve the peer and the next sequence number for a route.
+    fn prepare_enqueue(&self, node_id: u64) -> Result<PreparedEnqueue, ConnectionError> {
+        let peer = self
+            .peers
+            .get(&node_id)
+            .ok_or(ConnectionError::UnknownNode(node_id))?;
+        if !peer.state.is_connected() {
+            return Err(ConnectionError::UnknownNode(node_id));
+        }
+        Ok(PreparedEnqueue {
+            was_idle: !peer.state.busy.load(Ordering::Acquire),
+            seq: peer.state.next_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            state: Arc::clone(&peer.state),
+            tx: peer.tx.clone(),
+        })
+    }
+
+    /// Reserve one queue slot, waiting briefly for capacity while the peer is
+    /// merely busy; fail fast once it is known to be stalled.
+    async fn reserve_enqueue(&self, node_id: u64) -> Result<ReservedEnqueue, ConnectionError> {
+        let prepared = self.prepare_enqueue(node_id)?;
+        match prepared.tx.try_reserve_owned() {
+            Ok(permit) => Ok(ReservedEnqueue {
+                was_idle: prepared.was_idle,
+                seq: prepared.seq,
+                state: prepared.state,
+                permit,
+            }),
+            Err(mpsc::error::TrySendError::Full(tx)) => {
+                if prepared.state.stalled.load(Ordering::Acquire) {
+                    return Err(ConnectionError::Backlogged(node_id));
+                }
+                match tokio::time::timeout(ENQUEUE_TIMEOUT, tx.reserve_owned()).await {
+                    Ok(Ok(permit)) => Ok(ReservedEnqueue {
+                        was_idle: prepared.was_idle,
+                        seq: prepared.seq,
+                        state: prepared.state,
+                        permit,
+                    }),
+                    Ok(Err(_)) => Err(ConnectionError::UnknownNode(node_id)),
+                    Err(_) => {
+                        prepared.state.stalled.store(true, Ordering::Release);
+                        Err(ConnectionError::Backlogged(node_id))
+                    }
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ConnectionError::UnknownNode(node_id)),
+        }
+    }
+
+    fn enqueue_frame(
+        &self,
+        node_id: u64,
+        frame: Frame,
+    ) -> Result<(bool, u64, Arc<PeerState>), ConnectionError> {
+        let prepared = self.prepare_enqueue(node_id)?;
+        prepared
+            .tx
+            .try_send(PeerCommand::Frame {
+                frame,
+                seq: prepared.seq,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ConnectionError::Backlogged(node_id),
+                mpsc::error::TrySendError::Closed(_) => ConnectionError::UnknownNode(node_id),
+            })?;
+        Ok((prepared.was_idle, prepared.seq, prepared.state))
     }
 
     /// Check if a node is currently connected.
     #[must_use]
     pub fn is_connected(&self, node_id: u64) -> bool {
-        self.connections.contains_key(&node_id)
+        self.peers
+            .get(&node_id)
+            .is_some_and(|peer| peer.state.is_connected())
     }
 
     /// Return the number of active connections.
     #[must_use]
     pub fn connection_count(&self) -> usize {
-        self.connections.len()
+        self.peers
+            .values()
+            .filter(|peer| peer.state.is_connected())
+            .count()
+    }
+
+    /// Start connecting to a discovered node in the background, if needed.
+    ///
+    /// Unlike [`Self::on_node_discovered`], this never awaits the dial: the
+    /// connect attempt (bounded by an internal timeout) and reconnect backoff
+    /// run in the peer's writer task. Frames routed before the connection is
+    /// live are dropped as `UnknownNode`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime, because it spawns the peer's
+    /// writer task.
+    pub fn ensure_background_connect(&mut self, node_id: u64, addr: SocketAddr) {
+        if let Some(peer) = self.peers.get(&node_id) {
+            if peer.addr == addr {
+                // Already connected, connecting, or waiting to retry.
+                return;
+            }
+            // The advertised address changed: replace the peer.
+            if let Some(old) = self.peers.remove(&node_id) {
+                discard_peer(&old);
+            }
+        }
+        self.addresses.insert(node_id, addr);
+        let (tx, rx) = mpsc::channel(PEER_QUEUE_CAPACITY);
+        let state = Arc::new(PeerState::new(false));
+        let join = tokio::spawn(run_background_peer(
+            Arc::clone(&self.connector),
+            addr,
+            rx,
+            Arc::clone(&state),
+            self.reconnect_policy.clone(),
+        ));
+        self.peers.insert(
+            node_id,
+            Peer {
+                tx,
+                state,
+                join,
+                addr,
+            },
+        );
     }
 
     /// Called when a node is discovered (e.g., via SWIM gossip).
@@ -205,7 +574,12 @@ impl ConnectionManager {
     /// attempt counter is bumped only by [`Self::attempt_reconnect`] on failure,
     /// so it is incremented in exactly one place.
     pub fn on_connection_lost(&mut self, node_id: u64) -> Vec<ConnectionEvent> {
-        self.connections.remove(&node_id);
+        if let Some(peer) = self.peers.remove(&node_id) {
+            // The writer may be parked inside a blocked socket write; abort
+            // rather than await so the caller (for example a SWIM tick) never
+            // blocks on a dead peer.
+            discard_peer(&peer);
+        }
 
         let mut events = vec![ConnectionEvent::NodeDown(node_id)];
 
@@ -244,16 +618,12 @@ impl ConnectionManager {
             .copied()
             .ok_or(ConnectionError::UnknownNode(node_id))?;
 
-        match self.connector.connect(addr).await {
+        match connect_with_timeout(&self.connector, addr).await {
             Ok(conn) => {
-                // Replace any existing live connection, closing it first so we
-                // never silently leak/overwrite an open transport. This also
-                // guards against a concurrent reconnect having installed one.
-                if let Some(mut old) = self.connections.remove(&node_id) {
-                    let _ = old.close().await;
-                }
-                self.connections.insert(node_id, conn);
-                self.reconnect_attempts.remove(&node_id);
+                // Replace any existing live connection, closing it so we never
+                // silently leak/overwrite an open transport. This also guards
+                // against a concurrent reconnect having installed one.
+                self.replace_peer(node_id, addr, conn).await;
                 Ok(Duration::ZERO)
             }
             Err(e) => {
@@ -295,13 +665,17 @@ impl ConnectionManager {
             .map(|(&id, _)| id)
             .collect();
         for &id in stale {
-            if !self.connections.contains_key(&id) && !reaped.contains(&id) {
+            if !self.is_connected(id) && !reaped.contains(&id) {
                 reaped.push(id);
             }
         }
         for id in &reaped {
             self.addresses.remove(id);
             self.reconnect_attempts.remove(id);
+            if let Some(peer) = self.peers.remove(id) {
+                peer.join.abort();
+                peer.state.mark_down();
+            }
         }
         reaped
     }
@@ -325,18 +699,250 @@ impl ConnectionManager {
 
     /// Drain all connections. Closes each connection and clears the table.
     /// Returns the number of connections closed.
+    ///
+    /// Close handshakes share a single deadline, so one stuck peer cannot hold
+    /// the drain for longer than the internal close timeout in total;
+    /// stragglers are aborted.
     pub async fn drain_connections(&mut self) -> usize {
-        let count = self.connections.len();
-        let node_ids: Vec<u64> = self.connections.keys().copied().collect();
-        for node_id in node_ids {
-            if let Some(mut conn) = self.connections.remove(&node_id) {
-                let _ = conn.close().await;
+        let count = self.connection_count();
+        let peers: Vec<Peer> = self.peers.drain().map(|(_, peer)| peer).collect();
+        let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+        for peer in peers {
+            if !peer.state.is_connected() {
+                // Pending background dial: nothing to close.
+                discard_peer(&peer);
+                continue;
             }
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if peer
+                .tx
+                .try_send(PeerCommand::Close { ack: Some(ack_tx) })
+                .is_ok()
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let _ = tokio::time::timeout(remaining, ack_rx).await;
+            }
+            peer.join.abort();
+            let _ = peer.join.await;
+            peer.state.mark_down();
         }
         self.addresses.clear();
         self.reconnect_attempts.clear();
         count
     }
+}
+
+impl Drop for ConnectionManager {
+    fn drop(&mut self) {
+        for (_, peer) in self.peers.drain() {
+            // Dropping the queue also ends a writer that is polling it; abort
+            // to stop one parked inside a blocked socket write.
+            discard_peer(&peer);
+        }
+    }
+}
+
+/// Connect with the manager's bounded connect timeout.
+async fn connect_with_timeout(
+    connector: &Arc<dyn TransportConnector>,
+    addr: SocketAddr,
+) -> Result<Box<dyn TransportConnection>, TransportError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(addr))
+        .await
+        .unwrap_or_else(|_| {
+            Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "transport connect timed out",
+            )))
+        })
+}
+
+/// Wait, bounded by [`ROUTE_ACK_TIMEOUT`], for `marker` to reach `seq`.
+async fn wait_for_marker(marker: &watch::Sender<u64>, seq: u64) {
+    let mut receiver = marker.subscribe();
+    let _ = tokio::time::timeout(ROUTE_ACK_TIMEOUT, async move {
+        loop {
+            if *receiver.borrow_and_update() >= seq {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// Take one item that is already queued, without waiting.
+///
+/// Polls once with a no-op waker, outside Tokio's coop budget (which could
+/// otherwise report a queued item as pending). Unlike `Receiver::try_recv`, it
+/// never parks the worker thread on a send still in progress: that item is
+/// left for a later receive, as if not yet sent. Same pattern as the
+/// rebar-core mailbox's `take_queued`.
+pub(crate) fn take_queued<T>(rx: &mut mpsc::Receiver<T>) -> Option<T> {
+    let mut receive = pin!(tokio::task::coop::unconstrained(poll_fn(|cx| {
+        rx.poll_recv(cx)
+    })));
+    match receive
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(item) => item,
+        Poll::Pending => None,
+    }
+}
+
+/// Serve queued frames on a connection until it fails, is closed, or the
+/// manager drops the queue.
+///
+/// Frames are drained opportunistically into a reused batch and handed to
+/// `TransportConnection::send_batch`, so a transport with write coalescing
+/// (NODELAY TCP, one stream per QUIC connection) pays one write per batch
+/// instead of one per frame.
+async fn serve_peer(
+    conn: &mut dyn TransportConnection,
+    rx: &mut mpsc::Receiver<PeerCommand>,
+    state: &PeerState,
+) -> ServeOutcome {
+    let mut batch: Vec<Frame> = Vec::with_capacity(PEER_BATCH_SIZE);
+    while let Some(command) = rx.recv().await {
+        match command {
+            PeerCommand::Frame { frame, seq } => {
+                batch.push(frame);
+                let mut last_seq = seq;
+                let mut closing = false;
+                let mut close_ack = None;
+                // Opportunistically take everything already queued (including a
+                // close that arrived after these frames) into this batch.
+                while batch.len() < PEER_BATCH_SIZE {
+                    let Some(command) = take_queued(rx) else {
+                        break;
+                    };
+                    match command {
+                        PeerCommand::Frame { frame, seq } => {
+                            batch.push(frame);
+                            last_seq = seq;
+                        }
+                        PeerCommand::Close { ack } => {
+                            closing = true;
+                            close_ack = ack;
+                            break;
+                        }
+                    }
+                }
+                state.busy.store(true, Ordering::Release);
+                state.started.send_replace(last_seq);
+                let sent = conn.send_batch(&batch).await;
+                batch.clear();
+                state.busy.store(false, Ordering::Release);
+                state.written.send_replace(last_seq);
+                if sent.is_err() {
+                    return ServeOutcome::Failed;
+                }
+                state.stalled.store(false, Ordering::Release);
+                if closing {
+                    let _ = conn.close().await;
+                    if let Some(ack) = close_ack {
+                        let _ = ack.send(());
+                    }
+                    return ServeOutcome::Closed;
+                }
+            }
+            PeerCommand::Close { ack } => {
+                let _ = conn.close().await;
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+                return ServeOutcome::Closed;
+            }
+        }
+    }
+    ServeOutcome::Abandoned
+}
+
+/// Foreground peer writer: serves one already-established connection.
+async fn run_peer_writer(
+    mut conn: Box<dyn TransportConnection>,
+    mut rx: mpsc::Receiver<PeerCommand>,
+    state: Arc<PeerState>,
+) {
+    if !matches!(
+        serve_peer(conn.as_mut(), &mut rx, &state).await,
+        ServeOutcome::Closed
+    ) {
+        let _ = conn.close().await;
+    }
+    state.mark_down();
+}
+
+/// Background peer writer: dials (bounded), then serves; on transport failure
+/// it reconnects with the policy's backoff until closed or out of attempts.
+async fn run_background_peer(
+    connector: Arc<dyn TransportConnector>,
+    addr: SocketAddr,
+    mut rx: mpsc::Receiver<PeerCommand>,
+    state: Arc<PeerState>,
+    policy: ReconnectPolicy,
+) {
+    let mut attempt = 0u32;
+    loop {
+        match connect_with_timeout(&connector, addr).await {
+            Ok(mut conn) => {
+                attempt = 0;
+                state.mark_up();
+                let outcome = serve_peer(conn.as_mut(), &mut rx, &state).await;
+                if !matches!(outcome, ServeOutcome::Closed) {
+                    let _ = conn.close().await;
+                }
+                state.mark_down();
+                if matches!(outcome, ServeOutcome::Closed | ServeOutcome::Abandoned) {
+                    return;
+                }
+            }
+            Err(_) => state.mark_down(),
+        }
+        attempt = attempt.saturating_add(1);
+        if attempt >= policy.max_attempts {
+            return;
+        }
+        let delay = policy.backoff_delay(attempt);
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            command = rx.recv() => match command {
+                None => return,
+                Some(PeerCommand::Close { ack }) => {
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                    return;
+                }
+                // Frames cannot be enqueued while disconnected; drop stragglers.
+                Some(PeerCommand::Frame { .. }) => {}
+            },
+        }
+    }
+}
+
+/// Abort a peer that has no live connection to close politely.
+fn discard_peer(peer: &Peer) {
+    peer.join.abort();
+    peer.state.mark_down();
+}
+
+/// Politely close a peer, aborting its writer if the handshake stalls.
+async fn close_peer(peer: Peer) {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if peer
+        .tx
+        .try_send(PeerCommand::Close { ack: Some(ack_tx) })
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, ack_rx).await;
+    }
+    peer.join.abort();
+    let _ = peer.join.await;
+    peer.state.mark_down();
 }
 
 #[cfg(test)]
@@ -892,5 +1498,126 @@ mod tests {
         assert!(!mgr.is_connected(1));
         assert!(!mgr.is_connected(2));
         assert!(!mgr.is_connected(3));
+    }
+
+    #[tokio::test]
+    async fn batched_writes_preserve_order_and_deliver_all() {
+        let setup = MockSetup::new();
+        let (mut mgr, mock) = setup.manager();
+        mgr.connect(1, test_addr(4300)).await.unwrap();
+
+        // More frames than one writer batch (64), so several batches drain.
+        for i in 0..200u64 {
+            mgr.route_owned(1, send_frame(&format!("m{i}")))
+                .await
+                .unwrap();
+        }
+
+        // Closing is ordered behind every queued frame, so a successful
+        // disconnect proves the writer drained the whole queue.
+        mgr.disconnect(1).await.unwrap();
+        assert!(!mgr.is_connected(1));
+
+        let sent = mock.sent_data();
+        assert_eq!(sent.len(), 200, "every frame must reach the transport");
+        for (i, data) in sent.iter().enumerate() {
+            let frame = Frame::decode(data).unwrap();
+            assert_eq!(
+                frame.payload.as_str().unwrap(),
+                format!("m{i}"),
+                "frames must stay in enqueue order across batches"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_peer_write_does_not_block_other_peers() {
+        // Regression for the cross-peer head-of-line blocking finding: a peer
+        // whose socket write never completes must not delay routing to a
+        // healthy peer, and must not stall the next frame to itself.
+        struct StuckConnection;
+
+        #[async_trait::async_trait]
+        #[allow(clippy::unused_async_trait_impl)]
+        impl TransportConnection for StuckConnection {
+            async fn send(&mut self, _frame: &Frame) -> Result<(), TransportError> {
+                std::future::pending::<Result<(), TransportError>>().await
+            }
+            async fn recv(&mut self) -> Result<Frame, TransportError> {
+                Err(TransportError::ConnectionClosed)
+            }
+            async fn close(&mut self) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        struct SplitConnector {
+            stuck_addr: SocketAddr,
+            healthy_sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl TransportConnector for SplitConnector {
+            async fn connect(
+                &self,
+                addr: SocketAddr,
+            ) -> Result<Box<dyn TransportConnection>, TransportError> {
+                if addr == self.stuck_addr {
+                    Ok(Box::new(StuckConnection))
+                } else {
+                    Ok(Box::new(MockConnection::new(self.healthy_sent.clone())))
+                }
+            }
+        }
+
+        struct ArcSplitConnector(Arc<SplitConnector>);
+
+        #[async_trait::async_trait]
+        impl TransportConnector for ArcSplitConnector {
+            async fn connect(
+                &self,
+                addr: SocketAddr,
+            ) -> Result<Box<dyn TransportConnection>, TransportError> {
+                self.0.connect(addr).await
+            }
+        }
+
+        let connector = Arc::new(SplitConnector {
+            stuck_addr: test_addr(4200),
+            healthy_sent: Arc::new(Mutex::new(Vec::new())),
+        });
+        let healthy_sent = connector.healthy_sent.clone();
+
+        let mut mgr = ConnectionManager::new(Box::new(ArcSplitConnector(connector)));
+        mgr.connect(1, test_addr(4200)).await.unwrap();
+        mgr.connect(2, test_addr(4201)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // The first frame is dequeued by peer 1's writer, whose write then
+            // hangs forever; `route` must return once it is accepted.
+            mgr.route(1, &send_frame("stuck-1")).await.unwrap();
+            mgr.route(2, &send_frame("healthy-1")).await.unwrap();
+            assert_eq!(healthy_sent.lock().unwrap().len(), 1);
+            // Peer 1 is now busy: further frames to it must not wait, and the
+            // healthy peer keeps being served.
+            mgr.route(1, &send_frame("stuck-2")).await.unwrap();
+            mgr.route(2, &send_frame("healthy-2")).await.unwrap();
+
+            // Fill peer 1's bounded queue; once full, routing must report
+            // Backlogged (after a bounded wait) instead of blocking, and the
+            // healthy peer must still be served afterwards.
+            let mut backlogged = false;
+            for _ in 0..(PEER_QUEUE_CAPACITY + 4) {
+                if mgr.route(1, &send_frame("fill")).await.is_err() {
+                    backlogged = true;
+                    break;
+                }
+            }
+            assert!(backlogged, "a full per-peer queue must report Backlogged");
+            mgr.route(2, &send_frame("healthy-3")).await.unwrap();
+        })
+        .await
+        .expect("a stuck peer must not block routing to a healthy peer");
+        assert_eq!(healthy_sent.lock().unwrap().len(), 3);
     }
 }

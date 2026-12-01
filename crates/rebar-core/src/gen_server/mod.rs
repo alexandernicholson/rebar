@@ -89,8 +89,8 @@ mod tests {
         let rt = Arc::new(Runtime::new(1));
         let server_ref = spawn_gen_server(Arc::clone(&rt), CounterServer).await;
         server_ref.cast("inc".to_string()).unwrap();
-        // Yield to let the GenServer process the cast before the call
-        // (biased select prioritizes calls over casts)
+        // Not needed for ordering (calls and casts share one FIFO queue); kept
+        // so the cast is also processed before the call is even sent.
         tokio::task::yield_now().await;
         let reply = server_ref
             .call("get".to_string(), Duration::from_secs(1))
@@ -106,9 +106,46 @@ mod tests {
         for _ in 0..10 {
             server_ref.cast("inc".to_string()).unwrap();
         }
-        // Yield to let the GenServer process all casts before the call
-        // (biased select prioritizes calls over casts)
+        // Not needed for ordering (calls and casts share one FIFO queue); kept
+        // so the casts are also processed before the call is even sent.
         tokio::task::yield_now().await;
+        let reply = server_ref
+            .call("get".to_string(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(reply, 10);
+    }
+
+    #[tokio::test]
+    async fn gen_server_call_never_overtakes_earlier_casts() {
+        let rt = Arc::new(Runtime::new(1));
+        let server_ref = spawn_gen_server(Arc::clone(&rt), CounterServer).await;
+        for _ in 0..10 {
+            server_ref.cast("inc".to_string()).unwrap();
+        }
+        // No yield: the server has not run yet, so all ten casts are still
+        // queued when the call arrives and must be handled before it.
+        let reply = server_ref
+            .call("get".to_string(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(reply, 10);
+    }
+
+    #[tokio::test]
+    async fn gen_server_sys_command_jumps_queued_casts() {
+        let rt = Arc::new(Runtime::new(1));
+        let server_ref = spawn_gen_server(Arc::clone(&rt), CounterServer).await;
+        for _ in 0..10 {
+            server_ref.cast("inc".to_string()).unwrap();
+        }
+        // Sys commands keep priority over a backlog: the state is read before
+        // any of the casts queued ahead of the command runs.
+        let state = server_ref
+            .sys_get_state(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(state, 0);
         let reply = server_ref
             .call("get".to_string(), Duration::from_secs(1))
             .await
@@ -154,6 +191,83 @@ mod tests {
         let server_ref = spawn_gen_server(Arc::clone(&rt), SlowServer).await;
         let result = server_ref.call((), Duration::from_millis(50)).await;
         assert!(matches!(result, Err(CallError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn gen_server_skips_calls_abandoned_while_queued() {
+        enum TallyCall {
+            Inc,
+            Get,
+            Stall(Duration),
+        }
+
+        struct Tally;
+
+        #[async_trait::async_trait]
+        impl GenServer for Tally {
+            type State = u64;
+            type Call = TallyCall;
+            type Cast = ();
+            type Reply = u64;
+
+            async fn init(&self, _ctx: &GenServerContext) -> Result<Self::State, String> {
+                Ok(0)
+            }
+
+            async fn handle_call(
+                &self,
+                msg: Self::Call,
+                _from: ProcessId,
+                state: &mut Self::State,
+                _ctx: &GenServerContext,
+            ) -> Self::Reply {
+                match msg {
+                    TallyCall::Inc => *state += 1,
+                    TallyCall::Get => {}
+                    TallyCall::Stall(pause) => tokio::time::sleep(pause).await,
+                }
+                *state
+            }
+
+            async fn handle_cast(
+                &self,
+                _msg: Self::Cast,
+                _state: &mut Self::State,
+                _ctx: &GenServerContext,
+            ) {
+            }
+        }
+
+        let rt = Arc::new(Runtime::new(1));
+        let server_ref = spawn_gen_server(Arc::clone(&rt), Tally).await;
+        let tiny = Duration::from_millis(20);
+        let ample = Duration::from_secs(5);
+
+        // Suspended: the increment times out while parked; after resume the
+        // server skips it instead of applying it.
+        server_ref.sys_suspend(ample).await.unwrap();
+        let abandoned = server_ref.call(TallyCall::Inc, tiny).await;
+        assert!(matches!(abandoned, Err(CallError::Timeout)));
+        server_ref.sys_resume(ample).await.unwrap();
+        assert_eq!(server_ref.call(TallyCall::Get, ample).await.unwrap(), 0);
+
+        // Busy: the increment times out queued behind a slow call, and is
+        // skipped once the server gets to it.
+        let busy = {
+            let server_ref = server_ref.clone();
+            tokio::spawn(async move {
+                server_ref
+                    .call(TallyCall::Stall(Duration::from_millis(300)), ample)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let abandoned = server_ref.call(TallyCall::Inc, tiny).await;
+        assert!(matches!(abandoned, Err(CallError::Timeout)));
+        assert_eq!(busy.await.unwrap().unwrap(), 0);
+
+        // Calls whose callers are still waiting run as usual.
+        assert_eq!(server_ref.call(TallyCall::Inc, ample).await.unwrap(), 1);
     }
 
     #[tokio::test]

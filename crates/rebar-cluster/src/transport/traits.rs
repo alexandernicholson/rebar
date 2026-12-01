@@ -19,6 +19,26 @@ pub enum TransportError {
 #[async_trait]
 pub trait TransportConnection: Send + Sync {
     async fn send(&mut self, frame: &Frame) -> Result<(), TransportError>;
+
+    /// Send `frames` in order, coalescing them into as few writes as the
+    /// transport allows.
+    ///
+    /// Prefer this over repeated [`Self::send`] calls when several frames are
+    /// queued for the same peer: TCP connections disable Nagle's algorithm,
+    /// so every `send` leaves as its own segment, while a batch shares one
+    /// write. The default implementation sends each frame individually.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered; frames before the failing one may
+    /// already have been written.
+    async fn send_batch(&mut self, frames: &[Frame]) -> Result<(), TransportError> {
+        for frame in frames {
+            self.send(frame).await?;
+        }
+        Ok(())
+    }
+
     async fn recv(&mut self) -> Result<Frame, TransportError>;
     async fn close(&mut self) -> Result<(), TransportError>;
 }

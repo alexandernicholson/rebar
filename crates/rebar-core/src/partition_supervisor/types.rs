@@ -33,9 +33,7 @@ impl PartitionSupervisorSpec {
     /// - `max_seconds`: 5
     #[must_use]
     pub fn new() -> Self {
-        let partitions = std::thread::available_parallelism()
-            .map(std::num::NonZero::get)
-            .unwrap_or(1);
+        let partitions = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             partitions,
             strategy: RestartStrategy::OneForOne,

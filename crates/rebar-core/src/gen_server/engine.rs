@@ -1,12 +1,19 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::future::{poll_fn, ready};
+use std::panic::{self, AssertUnwindSafe};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::gen_server::types::{CallEnvelope, CallError, GenServer, GenServerContext};
-use crate::process::mailbox::Mailbox;
-use crate::process::table::ProcessHandle;
-use crate::process::{ExitReason, ProcessId, SendError};
+use crate::gen_server::types::{CallEnvelope, CallError, Envelope, GenServer, GenServerContext};
+use crate::process::mailbox::{Mailbox, MailboxRx};
+use crate::process::table::{ProcessHandle, ProcessTable};
+use crate::process::{ExitReason, Message, ProcessId, SendError};
+use crate::router::{LocalRouter, MessageRouter};
 use crate::runtime::Runtime;
 use crate::sys::{DebugOpts, ProcessRunState, ProcessStatus};
 
@@ -20,7 +27,7 @@ use crate::sys::{DebugOpts, ProcessRunState, ProcessStatus};
 /// without requiring `S::State` to be `Any`.
 type StateGetter<S> = Box<dyn FnOnce(&<S as GenServer>::State) + Send>;
 
-/// Commands sent over the sys channel to the engine loop.
+/// Commands queued for the engine loop by the sys debug methods.
 pub(crate) enum SysCommand<S: GenServer> {
     /// Clone the current state and send it back.
     GetState(StateGetter<S>),
@@ -32,6 +39,52 @@ pub(crate) enum SysCommand<S: GenServer> {
     GetStatus(oneshot::Sender<ProcessStatus>),
 }
 
+/// Sys commands waiting for the engine, kept beside the request channel so
+/// they keep priority over a backlog: the engine checks `pending` before every
+/// message, and an [`Envelope::Sys`] marker wakes it when idle.
+///
+/// The engine holds the only strong reference. When it stops, queued commands
+/// drop with the queue and their callers see `ServerDead`.
+struct SysQueue<S: GenServer> {
+    pending: AtomicBool,
+    commands: Mutex<VecDeque<SysCommand<S>>>,
+}
+
+impl<S: GenServer> SysQueue<S> {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            commands: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn push(&self, cmd: SysCommand<S>) {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(cmd);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    /// Run every queued command. Commands are popped one at a time so no lock
+    /// is held while one runs (`GetState` runs the state's `Clone`).
+    fn run(&self, state: &S::State, debug: &mut InternalDebugState, pid: ProcessId) {
+        // Plain load first: the usual nothing-queued case writes nothing.
+        if !self.pending.load(Ordering::Relaxed) || !self.pending.swap(false, Ordering::Acquire) {
+            return;
+        }
+        loop {
+            let next = self
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            let Some(cmd) = next else { break };
+            handle_sys_command::<S>(cmd, state, debug, pid);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GenServerRef
 // ---------------------------------------------------------------------------
@@ -39,9 +92,9 @@ pub(crate) enum SysCommand<S: GenServer> {
 /// Handle to a running `GenServer`, used by clients to send calls and casts.
 pub struct GenServerRef<S: GenServer> {
     pid: ProcessId,
-    call_tx: mpsc::Sender<CallEnvelope<S>>,
-    cast_tx: mpsc::UnboundedSender<S::Cast>,
-    sys_tx: mpsc::Sender<SysCommand<S>>,
+    /// Calls and casts in send order, plus sys wake-ups.
+    tx: mpsc::UnboundedSender<Envelope<S>>,
+    sys: Weak<SysQueue<S>>,
 }
 
 // Manual Clone because derive requires S: Clone which we don't need
@@ -49,9 +102,8 @@ impl<S: GenServer> Clone for GenServerRef<S> {
     fn clone(&self) -> Self {
         Self {
             pid: self.pid,
-            call_tx: self.call_tx.clone(),
-            cast_tx: self.cast_tx.clone(),
-            sys_tx: self.sys_tx.clone(),
+            tx: self.tx.clone(),
+            sys: self.sys.clone(),
         }
     }
 }
@@ -65,6 +117,11 @@ impl<S: GenServer> GenServerRef<S> {
 
     /// Send a synchronous call and wait for the reply.
     ///
+    /// Calls and casts share one queue, so the server handles this call after
+    /// every cast sent earlier from the same task. If the call times out (or is
+    /// dropped) before the server reaches it, the server skips it:
+    /// `handle_call` never runs for an abandoned call.
+    ///
     /// # Errors
     ///
     /// Returns `CallError::ServerDead` if the server has shut down, or
@@ -77,19 +134,14 @@ impl<S: GenServer> GenServerRef<S> {
             reply_tx,
         };
 
-        // The whole call — enqueue plus reply — shares one timeout budget so a
-        // full or suspended server cannot hang the caller indefinitely on the
-        // `send().await` alone. A bounded `call_tx` channel only completes the
-        // send once the server makes room, which a suspended server never does.
-        let deadline = tokio::time::Instant::now() + timeout;
+        // Enqueueing never waits (the queue is unbounded), so the whole budget
+        // covers the reply: a busy or suspended server yields `Timeout`, never
+        // a hang.
+        self.tx
+            .send(Envelope::Call(envelope))
+            .map_err(|_| CallError::ServerDead)?;
 
-        match tokio::time::timeout_at(deadline, self.call_tx.send(envelope)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(CallError::ServerDead),
-            Err(_) => return Err(CallError::Timeout),
-        }
-
-        match tokio::time::timeout_at(deadline, reply_rx).await {
+        match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(CallError::ServerDead),
             Err(_) => Err(CallError::Timeout),
@@ -102,14 +154,39 @@ impl<S: GenServer> GenServerRef<S> {
     ///
     /// Returns `SendError::ProcessDead` if the server has shut down.
     pub fn cast(&self, msg: S::Cast) -> Result<(), SendError> {
-        self.cast_tx
-            .send(msg)
+        self.tx
+            .send(Envelope::Cast(msg))
             .map_err(|_| SendError::ProcessDead(self.pid))
     }
 
     // -----------------------------------------------------------------------
     // Sys debug methods
     // -----------------------------------------------------------------------
+
+    /// Queue a sys command built around a reply channel and wait for the reply.
+    async fn sys_request<T: Send>(
+        &self,
+        timeout: Duration,
+        command: impl FnOnce(oneshot::Sender<T>) -> SysCommand<S> + Send,
+    ) -> Result<T, CallError> {
+        let (tx, rx) = oneshot::channel();
+        // Push, then wake. The strong reference ends with this statement, so a
+        // dying engine still drops the command and its caller sees
+        // `ServerDead` rather than waiting out the timeout.
+        self.sys
+            .upgrade()
+            .ok_or(CallError::ServerDead)?
+            .push(command(tx));
+        self.tx
+            .send(Envelope::Sys)
+            .map_err(|_| CallError::ServerDead)?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(CallError::ServerDead),
+            Err(_) => Err(CallError::Timeout),
+        }
+    }
 
     /// Get the current state of the server (for debugging).
     ///
@@ -123,20 +200,12 @@ impl<S: GenServer> GenServerRef<S> {
     where
         S::State: Clone,
     {
-        let (tx, rx) = oneshot::channel();
-        let getter: StateGetter<S> = Box::new(move |state: &S::State| {
-            let _ = tx.send(state.clone());
-        });
-        self.sys_tx
-            .send(SysCommand::GetState(getter))
-            .await
-            .map_err(|_| CallError::ServerDead)?;
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(state)) => Ok(state),
-            Ok(Err(_)) => Err(CallError::ServerDead),
-            Err(_) => Err(CallError::Timeout),
-        }
+        self.sys_request(timeout, |tx| {
+            SysCommand::GetState(Box::new(move |state: &S::State| {
+                let _ = tx.send(state.clone());
+            }))
+        })
+        .await
     }
 
     /// Suspend the server so it stops processing calls, casts, and info
@@ -150,17 +219,7 @@ impl<S: GenServer> GenServerRef<S> {
     /// Returns `CallError::Timeout` if the server does not respond within the
     /// given duration, or `CallError::ServerDead` if the server has shut down.
     pub async fn sys_suspend(&self, timeout: Duration) -> Result<(), CallError> {
-        let (tx, rx) = oneshot::channel();
-        self.sys_tx
-            .send(SysCommand::Suspend(tx))
-            .await
-            .map_err(|_| CallError::ServerDead)?;
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(CallError::ServerDead),
-            Err(_) => Err(CallError::Timeout),
-        }
+        self.sys_request(timeout, SysCommand::Suspend).await
     }
 
     /// Resume a suspended server so it processes messages again.
@@ -173,17 +232,7 @@ impl<S: GenServer> GenServerRef<S> {
     /// Returns `CallError::Timeout` if the server does not respond within the
     /// given duration, or `CallError::ServerDead` if the server has shut down.
     pub async fn sys_resume(&self, timeout: Duration) -> Result<(), CallError> {
-        let (tx, rx) = oneshot::channel();
-        self.sys_tx
-            .send(SysCommand::Resume(tx))
-            .await
-            .map_err(|_| CallError::ServerDead)?;
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(CallError::ServerDead),
-            Err(_) => Err(CallError::Timeout),
-        }
+        self.sys_request(timeout, SysCommand::Resume).await
     }
 
     /// Get the server's status including PID, run state, and debug options.
@@ -198,17 +247,7 @@ impl<S: GenServer> GenServerRef<S> {
         &self,
         timeout: Duration,
     ) -> Result<ProcessStatus, CallError> {
-        let (tx, rx) = oneshot::channel();
-        self.sys_tx
-            .send(SysCommand::GetStatus(tx))
-            .await
-            .map_err(|_| CallError::ServerDead)?;
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(status)) => Ok(status),
-            Ok(Err(_)) => Err(CallError::ServerDead),
-            Err(_) => Err(CallError::Timeout),
-        }
+        self.sys_request(timeout, SysCommand::GetStatus).await
     }
 }
 
@@ -244,30 +283,21 @@ impl InternalDebugState {
 // ---------------------------------------------------------------------------
 
 /// Process a single `SysCommand` against the engine's state and debug info.
-///
-/// Returns `true` if the engine should break out of a suspended loop (i.e.
-/// a `Resume` command was received).
 fn handle_sys_command<S: GenServer>(
     cmd: SysCommand<S>,
     state: &S::State,
     debug: &mut InternalDebugState,
     pid: ProcessId,
-) -> bool {
+) {
     match cmd {
-        SysCommand::GetState(getter) => {
-            getter(state);
-            false
-        }
+        SysCommand::GetState(getter) => getter(state),
         SysCommand::Suspend(reply) => {
             debug.suspended = true;
             let _ = reply.send(());
-            false
         }
         SysCommand::Resume(reply) => {
             debug.suspended = false;
             let _ = reply.send(());
-            // Signal to break out of the suspended loop
-            true
         }
         SysCommand::GetStatus(reply) => {
             let status = ProcessStatus {
@@ -277,7 +307,6 @@ fn handle_sys_command<S: GenServer>(
                 state_description: format!("{pid} — state type: {}", std::any::type_name::<S::State>()),
             };
             let _ = reply.send(status);
-            false
         }
     }
 }
@@ -294,150 +323,203 @@ pub async fn spawn_gen_server<S: GenServer>(
     runtime: Arc<Runtime>,
     server: S,
 ) -> GenServerRef<S> {
-    let pid = runtime.table().allocate_pid();
-
-    // Typed channels for call/cast
-    let (call_tx, mut call_rx) = mpsc::channel::<CallEnvelope<S>>(64);
-    let (cast_tx, mut cast_rx) = mpsc::unbounded_channel::<S::Cast>();
-
-    // Sys debug channel — highest priority in the event loop
-    let (sys_tx, mut sys_rx) = mpsc::channel::<SysCommand<S>>(16);
-
-    // Standard mailbox for handle_info
-    let (mailbox_tx, mut mailbox_rx) = Mailbox::unbounded();
-    runtime
-        .table()
-        .insert(pid, ProcessHandle::new(mailbox_tx));
-
     let table = Arc::clone(runtime.table());
+    let pid = table.allocate_pid();
 
-    // Create a LocalRouter for the GenServer context to send messages
-    let local_router: Arc<dyn crate::router::MessageRouter> =
-        Arc::new(crate::router::LocalRouter::new(Arc::clone(runtime.table())));
+    // Calls and casts share one FIFO request channel; the routable mailbox
+    // carries `handle_info` traffic; sys commands ride a side queue.
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (mailbox_tx, mailbox_rx) = Mailbox::unbounded();
+    table.insert(pid, ProcessHandle::new(mailbox_tx));
+    let sys = Arc::new(SysQueue::new());
+    let server_ref = GenServerRef {
+        pid,
+        tx,
+        sys: Arc::downgrade(&sys),
+    };
 
-    // Continue channel for handle_continue support
-    let (continue_tx, mut continue_rx) = mpsc::unbounded_channel::<rmpv::Value>();
-    let ctx = GenServerContext::with_continue(pid, local_router, continue_tx);
+    let router: Arc<dyn MessageRouter> = Arc::new(LocalRouter::new(Arc::clone(&table)));
+    let ctx = GenServerContext::with_router(pid, router);
 
-    // Spawn the event loop
     tokio::spawn(async move {
-        let inner = tokio::spawn(async move {
-            // Initialize
-            let mut state = match server.init(&ctx).await {
-                Ok(s) => s,
-                Err(_e) => {
-                    return;
-                }
-            };
-
-            let mut debug = InternalDebugState::new();
-
-            // Event loop: select between sys, call, cast, info, and continue
-            loop {
-                // Process at most ONE pending continue before external messages.
-                // This keeps handle_continue ahead of the next mailbox message
-                // (matching Elixir's semantics) while ensuring a continue that
-                // re-enqueues itself cannot starve sys/shutdown: each iteration
-                // falls through to the select! below, which still observes any
-                // freshly queued continue on the next pass.
-                if let Ok(payload) = continue_rx.try_recv() {
-                    server
-                        .handle_continue(payload, &mut state, &ctx)
-                        .await;
-                }
-
-                // Drain any pending sys commands first (non-blocking).
-                while let Ok(cmd) = sys_rx.try_recv() {
-                    handle_sys_command::<S>(cmd, &state, &mut debug, pid);
-                }
-
-                // If suspended, only process sys commands until a Resume; the
-                // loop also ends if the sys channel closes (→ shutdown).
-                if debug.suspended {
-                    while let Some(cmd) = sys_rx.recv().await {
-                        if handle_sys_command::<S>(cmd, &state, &mut debug, pid) {
-                            break; // resumed
-                        }
-                    }
-                    if debug.suspended {
-                        break; // channel closed, not a Resume → shut down
-                    }
-                    continue; // resumed → restart the loop
-                }
-
-                // `biased` select: a client's `cast` then `call` travel on
-                // distinct channels, so the later `call` may be observed first.
-                // Strict per-sender ordering would need one shared channel (a
-                // public-shape rework); clients needing it must synchronise.
-                tokio::select! {
-                    biased;
-
-                    // Highest priority: sys debug commands
-                    cmd = sys_rx.recv() => {
-                        let Some(cmd) = cmd else { break }; // all refs dropped
-                        handle_sys_command::<S>(cmd, &state, &mut debug, pid);
-                    }
-
-                    // Prioritize calls (they have timeouts)
-                    call = call_rx.recv() => {
-                        let Some(envelope) = call else { break };
-                        let reply = server
-                            .handle_call(envelope.msg, envelope.from, &mut state, &ctx)
-                            .await;
-                        let _ = envelope.reply_tx.send(reply);
-                    }
-
-                    cast = cast_rx.recv() => {
-                        let Some(msg) = cast else { break };
-                        server.handle_cast(msg, &mut state, &ctx).await;
-                    }
-
-                    info = mailbox_rx.recv() => {
-                        let Some(msg) = info else { break };
-                        server.handle_info(msg, &mut state, &ctx).await;
-                    }
-
-                    // Lowest priority: a continue that arrived after the top-of-loop
-                    // `try_recv`. Because we only take one continue per iteration up
-                    // top, this arm guarantees a pending continue is eventually run
-                    // even when no external message is flowing — without letting a
-                    // self-reenqueuing continue starve the higher-priority arms.
-                    Some(payload) = continue_rx.recv() => {
-                        server.handle_continue(payload, &mut state, &ctx).await;
-                    }
-                }
+        // Declared first so it drops last: the server's channels are closed
+        // before monitors see `DOWN`.
+        let _exit = ExitGuard { table, pid };
+        let mut engine = pin!(serve(server, ctx, rx, mailbox_rx, sys));
+        // Panic isolation without a second task: catch the unwind at the poll
+        // boundary and report it (don't swallow); `_exit` then routes the death
+        // through `cleanup_process` like any other exit.
+        let outcome = poll_fn(|cx| {
+            match panic::catch_unwind(AssertUnwindSafe(|| engine.as_mut().poll(cx))) {
+                Ok(poll) => poll.map(Ok),
+                Err(payload) => Poll::Ready(Err(payload)),
             }
-
-            // Graceful shutdown: best-effort drain of any pending casts and info
-            // messages so they are not silently lost, then run `terminate`. Calls
-            // are intentionally not drained — their callers will observe
-            // `ServerDead`/`Timeout` and can retry. Sys commands are debug-only.
-            while let Ok(msg) = cast_rx.try_recv() {
-                server.handle_cast(msg, &mut state, &ctx).await;
-            }
-            while let Some(msg) = mailbox_rx.try_recv() {
-                server.handle_info(msg, &mut state, &ctx).await;
-            }
-            server.terminate(ExitReason::Normal, &mut state).await;
-        });
-
-        // Panic isolation: whether the inner task completes or panics, route
-        // the death through `cleanup_process` so monitors get a `DOWN` and
-        // names are unregistered. A panic surfaces as a `JoinError`; report it
-        // (don't swallow) but never panic in this guard, or cleanup would be
-        // skipped and a watcher would hang forever.
-        if let Err(join_err) = inner.await
-            && join_err.is_panic()
-        {
-            eprintln!("rebar gen_server {pid} panicked: {join_err}");
+        })
+        .await;
+        if let Err(payload) = outcome {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string payload");
+            eprintln!("rebar gen_server {pid} panicked: {msg}");
         }
-        table.cleanup_process(pid);
     });
 
-    GenServerRef {
-        pid,
-        call_tx,
-        cast_tx,
-        sys_tx,
+    server_ref
+}
+
+/// Routes the server's death through `cleanup_process` however the engine
+/// stops (return, caught panic or runtime shutdown), so monitors get `DOWN`
+/// and names are unregistered.
+struct ExitGuard {
+    table: Arc<ProcessTable>,
+    pid: ProcessId,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.table.cleanup_process(self.pid);
     }
+}
+
+/// What the engine handles next.
+enum Next<S: GenServer> {
+    Request(Envelope<S>),
+    Info(Message),
+    Continue,
+    Closed,
+}
+
+/// The engine loop: runs `init`, serves until every ref is dropped or the
+/// mailbox closes, then drains what is queued and runs `terminate`.
+async fn serve<S: GenServer>(
+    server: S,
+    ctx: GenServerContext,
+    mut rx: mpsc::UnboundedReceiver<Envelope<S>>,
+    mut mailbox_rx: MailboxRx,
+    sys: Arc<SysQueue<S>>,
+) {
+    let pid = ctx.self_pid();
+    let Ok(mut state) = server.init(&ctx).await else {
+        return;
+    };
+    let mut debug = InternalDebugState::new();
+    // Calls and casts that arrived while suspended, replayed in order.
+    let mut parked: VecDeque<Envelope<S>> = VecDeque::new();
+
+    'serve: loop {
+        // At most ONE continue runs ahead of the next message: handle_continue
+        // precedes the next mailbox message (Elixir's semantics), yet a
+        // continue that keeps re-enqueueing itself cannot starve the rest.
+        if let Some(payload) = ctx.take_continue() {
+            run_continue(&server, payload, &mut state, &ctx).await;
+        }
+
+        // Sys commands jump any backlog: they are checked before every message.
+        sys.run(&state, &mut debug, pid);
+
+        // Suspended: only sys commands run. Calls and casts are parked in
+        // arrival order and info stays in the mailbox; dropping every ref
+        // still shuts the server down.
+        if debug.suspended {
+            loop {
+                match rx.recv().await {
+                    Some(Envelope::Sys) => {
+                        sys.run(&state, &mut debug, pid);
+                        if !debug.suspended {
+                            continue 'serve;
+                        }
+                    }
+                    Some(request) => parked.push_back(request),
+                    None => break 'serve,
+                }
+            }
+        }
+
+        let next = if let Some(request) = parked.pop_front() {
+            // Replayed requests skip the channel's coop accounting; spend
+            // budget so a long replay still yields to other tasks.
+            tokio::task::coop::consume_budget().await;
+            Next::Request(request)
+        } else {
+            tokio::select! {
+                biased;
+                request = rx.recv() => request.map_or(Next::Closed, Next::Request),
+                info = mailbox_rx.recv() => info.map_or(Next::Closed, Next::Info),
+                // Lowest priority: further continues run while nothing waits.
+                () = ready(()), if ctx.has_continue() => Next::Continue,
+            }
+        };
+
+        match next {
+            Next::Request(Envelope::Call(call)) => {
+                // The caller already gave up (timed out or dropped the call)
+                // and can never see the reply: skip the abandoned work.
+                if !call.reply_tx.is_closed() {
+                    let reply = server
+                        .handle_call(call.msg, call.from, &mut state, &ctx)
+                        .await;
+                    let _ = call.reply_tx.send(reply);
+                }
+            }
+            Next::Request(Envelope::Cast(msg)) => {
+                server.handle_cast(msg, &mut state, &ctx).await;
+            }
+            Next::Request(Envelope::Sys) => sys.run(&state, &mut debug, pid),
+            Next::Info(msg) => server.handle_info(msg, &mut state, &ctx).await,
+            Next::Continue => {
+                if let Some(payload) = ctx.take_continue() {
+                    run_continue(&server, payload, &mut state, &ctx).await;
+                }
+            }
+            Next::Closed => break,
+        }
+    }
+
+    // Graceful shutdown: best-effort run of the casts and info already queued
+    // so they are not silently lost, then `terminate`. Queued calls are dropped
+    // unrun (their callers see `ServerDead`); sys commands are debug-only.
+    for request in parked {
+        if let Envelope::Cast(msg) = request {
+            server.handle_cast(msg, &mut state, &ctx).await;
+        }
+    }
+    while let Some(request) = recv_queued(rx.recv()).await {
+        if let Envelope::Cast(msg) = request {
+            server.handle_cast(msg, &mut state, &ctx).await;
+        }
+    }
+    while let Some(msg) = recv_queued(mailbox_rx.recv()).await {
+        server.handle_info(msg, &mut state, &ctx).await;
+    }
+    server.terminate(ExitReason::Normal, &mut state).await;
+}
+
+/// Runs one continue. It arrives without a channel receive, so it spends coop
+/// budget itself: a continue that keeps re-enqueueing itself must still yield,
+/// or a single-threaded runtime would never run the server's callers.
+async fn run_continue<S: GenServer>(
+    server: &S,
+    payload: rmpv::Value,
+    state: &mut S::State,
+    ctx: &GenServerContext,
+) {
+    tokio::task::coop::consume_budget().await;
+    server.handle_continue(payload, state, ctx).await;
+}
+
+/// Takes an item that is already queued, without waiting. Unlike tokio's
+/// `try_recv`, this never parks the worker thread on a sender mid-publish (that
+/// item is left behind, as if not yet sent), and `unconstrained` keeps the coop
+/// budget from cutting a drain short.
+async fn recv_queued<T: Send>(recv: impl Future<Output = Option<T>> + Send) -> Option<T> {
+    let mut recv = pin!(recv);
+    tokio::task::coop::unconstrained(poll_fn(|cx| {
+        Poll::Ready(match recv.as_mut().poll(cx) {
+            Poll::Ready(item) => item,
+            Poll::Pending => None,
+        })
+    }))
+    .await
 }

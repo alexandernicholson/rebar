@@ -4,6 +4,21 @@ use std::sync::Mutex;
 use rebar_core::process::ProcessId;
 use rebar_core::runtime::Runtime;
 
+/// Global allocator, installed by the default `mimalloc` feature.
+///
+/// For the cdylib this selects the allocator for every Rust allocation made
+/// inside the library (messages, mailboxes, tasks). Each of those allocations
+/// is freed by the library itself (`rebar_*_free`, process exit), never by the
+/// host's `free`, so the choice stays private to the `.so`.
+///
+/// **Rust consumers of the `rlib`:** with default features this static becomes
+/// the global allocator of your whole binary, and a binary that declares its
+/// own `#[global_allocator]` fails to compile. Depend on `rebar-ffi` with
+/// `default-features = false` to keep your own (or the system) allocator.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // ---------------------------------------------------------------------------
 // FFI types
 // ---------------------------------------------------------------------------
@@ -275,23 +290,61 @@ pub extern "C" fn rebar_runtime_free(rt: *mut RebarRuntime) {
 }
 
 // ---------------------------------------------------------------------------
-// block_on helper
+// Synchronous drive helpers
 // ---------------------------------------------------------------------------
+//
+// No exported function blocks on the runtime. Sends use the core's synchronous
+// `Runtime::send_now` and spawns its synchronous `Runtime::spawn_now`, entered
+// in the FFI runtime's context. Both are cheap and safe from any thread,
+// including a spawn callback running on a runtime worker, where `block_on`
+// would panic and `block_in_place` would hand the worker core to another
+// thread on every call.
 
-/// Drive `fut` to completion on the runtime's tokio executor.
-///
-/// `block_on` panics if called from within a tokio runtime context (e.g. from a
-/// callback already running on a runtime thread). When such a context exists we
-/// use `block_in_place` + the current handle instead, which is safe on a
-/// multi-thread runtime. Even so, callers should avoid invoking blocking FFI
-/// functions (`rebar_send`, `rebar_send_named`) from inside a `rebar_spawn`
-/// callback; doing so on the wrong runtime flavour returns an error rather than
-/// panicking (the panic itself can never cross the ABI, see [`guard_int`]).
-fn block_on<F: std::future::Future>(rt: &RebarRuntime, fut: F) -> F::Output {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(move || handle.block_on(fut)),
-        Err(_) => rt.tokio_rt.block_on(fut),
+/// Spawn a process on `rt` that runs `body` with its own PID, and write that
+/// PID to `pid_out` (already checked non-null by the caller). On any error
+/// return `body` is never run.
+fn spawn_process<F>(rt: &RebarRuntime, pid_out: *mut RebarPid, body: F) -> i32
+where
+    F: FnOnce(RebarPid) + Send + 'static,
+{
+    // `spawn_now` calls `tokio::spawn`, so it needs a runtime context. Entering
+    // this runtime's context (not whichever runtime the caller may be running
+    // on) keeps the process on the FFI runtime's executor.
+    let _context = rt.tokio_rt.enter();
+    let pid = rt.runtime.spawn_now(move |ctx| async move {
+        let pid = RebarPid::from_process_id(ctx.self_pid());
+        // A panic in the user callback must not unwind across the C ABI (UB)
+        // nor abort the spawned task in a way that skips process cleanup;
+        // contain it here.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(pid)));
+    });
+    if write_out(pid_out, RebarPid::from_process_id(pid)) {
+        REBAR_OK
+    } else {
+        REBAR_ERR_NULL_PTR
     }
+}
+
+/// Deliver `data` to `dest` as one [`rmpv::Value::Binary`] message.
+fn send_payload(rt: &RebarRuntime, dest: ProcessId, data: Vec<u8>) -> i32 {
+    match rt.runtime.send_now(dest, rmpv::Value::Binary(data)) {
+        Ok(()) => REBAR_OK,
+        Err(_) => REBAR_ERR_SEND_FAILED,
+    }
+}
+
+/// Resolve `name` through the FFI-local registry at send time, mapping each
+/// failure to its error code.
+fn resolve_name(rt: &RebarRuntime, name: *const u8, name_len: usize) -> Result<ProcessId, i32> {
+    if name.is_null() {
+        return Err(REBAR_ERR_NULL_PTR);
+    }
+    let name_bytes = bytes_from(name, name_len).ok_or(REBAR_ERR_INVALID_LEN)?;
+    let name_str = std::str::from_utf8(name_bytes).map_err(|_| REBAR_ERR_INVALID_NAME)?;
+    rt.registry()
+        .get(name_str)
+        .copied()
+        .ok_or(REBAR_ERR_NOT_FOUND)
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +354,9 @@ fn block_on<F: std::future::Future>(rt: &RebarRuntime, fut: F) -> F::Output {
 /// Spawn a new process that calls `callback` with its own PID.
 ///
 /// The new process's PID is written to `pid_out`.
-/// Returns 0 on success, or a negative error code on failure.
+/// Returns 0 on success, or a negative error code on failure. If an error is
+/// returned, `callback` is never invoked. The callback may run on a runtime
+/// worker thread before this function returns.
 ///
 /// # Callback panics
 ///
@@ -332,25 +387,44 @@ pub extern "C" fn rebar_spawn(
             Some(f) => f,
             None => return REBAR_ERR_NULL_PTR,
         };
+        // `extern "C"` fn pointers do not implement the `Fn*` traits.
+        spawn_process(rt, pid_out, move |pid| cb(pid))
+    })
+}
 
-        let pid = block_on(rt, async {
-            rt.runtime
-                .spawn(move |ctx| async move {
-                    let pid = ctx.self_pid();
-                    let ffi_pid = RebarPid::from_process_id(pid);
-                    // A panic in the user callback must not unwind across the
-                    // C ABI (UB) nor abort the spawned task in a way that skips
-                    // process cleanup; contain it here.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(ffi_pid)));
-                })
-                .await
-        });
-
-        if write_out(pid_out, RebarPid::from_process_id(pid)) {
-            REBAR_OK
-        } else {
-            REBAR_ERR_NULL_PTR
+/// Spawn a new process that calls `callback` with its own PID and `user_data`.
+///
+/// Identical to [`rebar_spawn`] except that `user_data` is handed to the
+/// callback unchanged, so a binding can tell which of its actors the process
+/// runs (e.g. a key into its own table) without global state. rebar never
+/// interprets `user_data`; a pointer can be passed by casting it through
+/// `uintptr_t`.
+///
+/// The new process's PID is written to `pid_out`.
+/// Returns 0 on success, or a negative error code on failure. If an error is
+/// returned, `callback` is never invoked. The callback may run on a runtime
+/// worker thread before this function returns. The callback panic rules of
+/// [`rebar_spawn`] apply.
+#[unsafe(no_mangle)]
+pub extern "C" fn rebar_spawn_with_data(
+    rt: *mut RebarRuntime,
+    callback: Option<extern "C" fn(RebarPid, u64)>,
+    user_data: u64,
+    pid_out: *mut RebarPid,
+) -> i32 {
+    guard_int(REBAR_ERR_INTERNAL, || {
+        let rt = match deref(rt) {
+            Some(rt) => rt,
+            None => return REBAR_ERR_NULL_PTR,
+        };
+        if pid_out.is_null() {
+            return REBAR_ERR_NULL_PTR;
         }
+        let cb = match callback {
+            Some(f) => f,
+            None => return REBAR_ERR_NULL_PTR,
+        };
+        spawn_process(rt, pid_out, move |pid| cb(pid, user_data))
     })
 }
 
@@ -379,15 +453,40 @@ pub extern "C" fn rebar_send(rt: *mut RebarRuntime, dest: RebarPid, msg: *const 
             Some(m) => m,
             None => return REBAR_ERR_NULL_PTR,
         };
-        let dest_pid = dest.to_process_id();
-        let payload = rmpv::Value::Binary(msg.data.clone());
+        send_payload(rt, dest.to_process_id(), msg.data.clone())
+    })
+}
 
-        let result = block_on(rt, async { rt.runtime.send(dest_pid, payload).await });
-
-        match result {
-            Ok(()) => REBAR_OK,
-            Err(_) => REBAR_ERR_SEND_FAILED,
-        }
+/// Send `len` bytes at `data` to the process `<node_id.local_id>`.
+///
+/// One-call equivalent of `rebar_msg_create` + [`rebar_send`] +
+/// `rebar_msg_free`: the payload is copied once, straight into the message,
+/// and the PID is passed as two scalars so bindings need not build a struct.
+/// The same [`rmpv::Value::Binary`] convention as [`rebar_send`] applies.
+/// `data` may be null when `len` is 0.
+///
+/// Returns 0 on success, `REBAR_ERR_NULL_PTR` if `rt` is null,
+/// `REBAR_ERR_INVALID_LEN` if `data` is null with a non-zero `len` or `len`
+/// exceeds `isize::MAX`, or `REBAR_ERR_SEND_FAILED` if the process is not
+/// reachable.
+#[unsafe(no_mangle)]
+pub extern "C" fn rebar_send_bytes(
+    rt: *mut RebarRuntime,
+    node_id: u64,
+    local_id: u64,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    guard_int(REBAR_ERR_INTERNAL, || {
+        let rt = match deref(rt) {
+            Some(rt) => rt,
+            None => return REBAR_ERR_NULL_PTR,
+        };
+        let data = match bytes_from(data, len) {
+            Some(d) => d,
+            None => return REBAR_ERR_INVALID_LEN,
+        };
+        send_payload(rt, ProcessId::new(node_id, local_id), data.to_vec())
     })
 }
 
@@ -534,31 +633,42 @@ pub extern "C" fn rebar_send_named(
             Some(m) => m,
             None => return REBAR_ERR_NULL_PTR,
         };
-        if name.is_null() {
-            return REBAR_ERR_NULL_PTR;
+        match resolve_name(rt, name, name_len) {
+            Ok(dest_pid) => send_payload(rt, dest_pid, msg.data.clone()),
+            Err(code) => code,
         }
-        let name_bytes = match bytes_from(name, name_len) {
-            Some(b) => b,
+    })
+}
+
+/// Send `len` bytes at `data` to the process registered under `name`.
+///
+/// One-call equivalent of `rebar_msg_create` + [`rebar_send_named`] +
+/// `rebar_msg_free`, copying the payload once. The name is resolved at send
+/// time exactly as in [`rebar_send_named`]; `data` may be null when `len` is 0.
+///
+/// Returns 0 on success, `REBAR_ERR_NOT_FOUND` if the name is not
+/// registered, `REBAR_ERR_INVALID_LEN` if `data` is null with a non-zero
+/// `len`, or another negative error code as for [`rebar_send_named`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rebar_send_named_bytes(
+    rt: *mut RebarRuntime,
+    name: *const u8,
+    name_len: usize,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    guard_int(REBAR_ERR_INTERNAL, || {
+        let rt = match deref(rt) {
+            Some(rt) => rt,
+            None => return REBAR_ERR_NULL_PTR,
+        };
+        let data = match bytes_from(data, len) {
+            Some(d) => d,
             None => return REBAR_ERR_INVALID_LEN,
         };
-        let name_str = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s,
-            Err(_) => return REBAR_ERR_INVALID_NAME,
-        };
-
-        // Resolve the name through the FFI-local registry at send time.
-        let dest_pid = match rt.registry().get(name_str).copied() {
-            Some(pid) => pid,
-            None => return REBAR_ERR_NOT_FOUND,
-        };
-
-        let payload = rmpv::Value::Binary(msg.data.clone());
-
-        let result = block_on(rt, async { rt.runtime.send(dest_pid, payload).await });
-
-        match result {
-            Ok(()) => REBAR_OK,
-            Err(_) => REBAR_ERR_SEND_FAILED,
+        match resolve_name(rt, name, name_len) {
+            Ok(dest_pid) => send_payload(rt, dest_pid, data.to_vec()),
+            Err(code) => code,
         }
     })
 }
@@ -570,7 +680,7 @@ pub extern "C" fn rebar_send_named(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
     use std::sync::mpsc;
 
     // -----------------------------------------------------------------------
@@ -1161,6 +1271,248 @@ mod tests {
             local_id: 0,
         };
         assert_eq!(rebar_spawn(rt, Some(noop), &mut pid2), REBAR_OK);
+
+        rebar_runtime_free(rt);
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-call send ABI, user-data spawn, and FFI calls made from inside a
+    // runtime (spawn callbacks, a caller's own current-thread runtime).
+    // -----------------------------------------------------------------------
+
+    /// Spawn a process that forwards the payload of every message it receives
+    /// to the returned channel until the runtime is freed.
+    fn spawn_recorder(rt: *mut RebarRuntime) -> (RebarPid, mpsc::Receiver<rmpv::Value>) {
+        let rt_ref = unsafe { &*rt };
+        let (tx, rx) = mpsc::channel();
+        let pid = rt_ref
+            .tokio_rt
+            .block_on(rt_ref.runtime.spawn(move |mut ctx| async move {
+                while let Some(msg) = ctx.recv().await {
+                    if tx.send(msg.payload().clone()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        (RebarPid::from_process_id(pid), rx)
+    }
+
+    fn next_payload(rx: &mpsc::Receiver<rmpv::Value>) -> rmpv::Value {
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the recorder received no message")
+    }
+
+    #[test]
+    fn send_bytes_delivers_one_binary_message() {
+        let rt = rebar_runtime_new(1);
+        assert!(!rt.is_null());
+        let (pid, rx) = spawn_recorder(rt);
+        let data = b"payload";
+
+        assert_eq!(
+            rebar_send_bytes(rt, pid.node_id, pid.local_id, data.as_ptr(), data.len()),
+            REBAR_OK
+        );
+        assert_eq!(next_payload(&rx), rmpv::Value::Binary(data.to_vec()));
+        // An empty payload may use a null pointer.
+        assert_eq!(
+            rebar_send_bytes(rt, pid.node_id, pid.local_id, std::ptr::null(), 0),
+            REBAR_OK
+        );
+        assert_eq!(next_payload(&rx), rmpv::Value::Binary(Vec::new()));
+
+        assert_eq!(
+            rebar_send_bytes(rt, pid.node_id, pid.local_id, std::ptr::null(), 1),
+            REBAR_ERR_INVALID_LEN
+        );
+        assert_eq!(
+            rebar_send_bytes(
+                rt,
+                pid.node_id,
+                pid.local_id,
+                data.as_ptr(),
+                (isize::MAX as usize) + 1
+            ),
+            REBAR_ERR_INVALID_LEN
+        );
+        assert_eq!(
+            rebar_send_bytes(rt, 1, 999_999, data.as_ptr(), data.len()),
+            REBAR_ERR_SEND_FAILED
+        );
+        assert_eq!(
+            rebar_send_bytes(
+                std::ptr::null_mut(),
+                pid.node_id,
+                pid.local_id,
+                data.as_ptr(),
+                data.len()
+            ),
+            REBAR_ERR_NULL_PTR
+        );
+
+        rebar_runtime_free(rt);
+    }
+
+    #[test]
+    fn send_named_bytes_resolves_the_name_at_send_time() {
+        let rt = rebar_runtime_new(1);
+        assert!(!rt.is_null());
+        let (pid, rx) = spawn_recorder(rt);
+        let name = b"recorder";
+        let data = b"named";
+
+        assert_eq!(
+            rebar_send_named_bytes(rt, name.as_ptr(), name.len(), data.as_ptr(), data.len()),
+            REBAR_ERR_NOT_FOUND
+        );
+        assert_eq!(rebar_register(rt, name.as_ptr(), name.len(), pid), REBAR_OK);
+        assert_eq!(
+            rebar_send_named_bytes(rt, name.as_ptr(), name.len(), data.as_ptr(), data.len()),
+            REBAR_OK
+        );
+        assert_eq!(next_payload(&rx), rmpv::Value::Binary(data.to_vec()));
+
+        let bad = [0xFF_u8];
+        assert_eq!(
+            rebar_send_named_bytes(rt, bad.as_ptr(), bad.len(), data.as_ptr(), data.len()),
+            REBAR_ERR_INVALID_NAME
+        );
+        assert_eq!(
+            rebar_send_named_bytes(rt, std::ptr::null(), 4, data.as_ptr(), data.len()),
+            REBAR_ERR_NULL_PTR
+        );
+        assert_eq!(
+            rebar_send_named_bytes(rt, name.as_ptr(), name.len(), std::ptr::null(), 1),
+            REBAR_ERR_INVALID_LEN
+        );
+        assert_eq!(
+            rebar_send_named_bytes(
+                std::ptr::null_mut(),
+                name.as_ptr(),
+                name.len(),
+                data.as_ptr(),
+                data.len()
+            ),
+            REBAR_ERR_NULL_PTR
+        );
+
+        rebar_runtime_free(rt);
+    }
+
+    #[test]
+    fn spawn_with_data_hands_pid_and_user_data_to_the_callback() {
+        static RT: AtomicPtr<RebarRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        static RECORDER: AtomicU64 = AtomicU64::new(0);
+        // Runs on a runtime worker and reports its arguments to the recorder,
+        // which also exercises an FFI send made from inside a callback.
+        extern "C" fn report(pid: RebarPid, user_data: u64) {
+            let mut bytes = user_data.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&pid.local_id.to_le_bytes());
+            let rt = RT.load(Ordering::SeqCst);
+            let to = RECORDER.load(Ordering::SeqCst);
+            let _ = rebar_send_bytes(rt, 1, to, bytes.as_ptr(), bytes.len());
+        }
+
+        let rt = rebar_runtime_new(1);
+        assert!(!rt.is_null());
+        let (recorder, rx) = spawn_recorder(rt);
+        RT.store(rt, Ordering::SeqCst);
+        RECORDER.store(recorder.local_id, Ordering::SeqCst);
+
+        let mark = 0xDEAD_BEEF_CAFE_F00D_u64;
+        let mut pid = RebarPid {
+            node_id: 0,
+            local_id: 0,
+        };
+        assert_eq!(
+            rebar_spawn_with_data(rt, Some(report), mark, &mut pid),
+            REBAR_OK
+        );
+        assert_eq!(pid.node_id, 1);
+        let mut expected = mark.to_le_bytes().to_vec();
+        expected.extend_from_slice(&pid.local_id.to_le_bytes());
+        assert_eq!(next_payload(&rx), rmpv::Value::Binary(expected));
+
+        assert_eq!(
+            rebar_spawn_with_data(std::ptr::null_mut(), Some(report), mark, &mut pid),
+            REBAR_ERR_NULL_PTR
+        );
+        assert_eq!(
+            rebar_spawn_with_data(rt, None, mark, &mut pid),
+            REBAR_ERR_NULL_PTR
+        );
+        assert_eq!(
+            rebar_spawn_with_data(rt, Some(report), mark, std::ptr::null_mut()),
+            REBAR_ERR_NULL_PTR
+        );
+
+        rebar_runtime_free(rt);
+    }
+
+    #[test]
+    fn spawn_and_send_work_inside_a_callers_current_thread_runtime() {
+        static RT: AtomicPtr<RebarRuntime> = AtomicPtr::new(std::ptr::null_mut());
+        static RECORDER: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static ON_CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        // Reports whether the process ran on the caller's thread (i.e. on the
+        // caller's runtime) followed by its own pid.
+        extern "C" fn report(pid: RebarPid, _user_data: u64) {
+            let mut bytes = vec![u8::from(ON_CALLER.with(std::cell::Cell::get))];
+            bytes.extend_from_slice(&pid.local_id.to_le_bytes());
+            let rt = RT.load(Ordering::SeqCst);
+            let to = RECORDER.load(Ordering::SeqCst);
+            let _ = rebar_send_bytes(rt, 1, to, bytes.as_ptr(), bytes.len());
+        }
+
+        let rt = rebar_runtime_new(1);
+        assert!(!rt.is_null());
+        let (recorder, rx) = spawn_recorder(rt);
+        RT.store(rt, Ordering::SeqCst);
+        RECORDER.store(recorder.local_id, Ordering::SeqCst);
+
+        // Blocking is impossible inside a current-thread runtime, so neither
+        // call may try to, and the process must land on the FFI runtime: the
+        // caller yields while its runtime is driven, so a process misplaced on
+        // it would run right here, on the caller's thread.
+        ON_CALLER.with(|on_caller| on_caller.set(true));
+        let caller = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let spawned = caller.block_on(async {
+            let mut pid = RebarPid {
+                node_id: 0,
+                local_id: 0,
+            };
+            assert_eq!(
+                rebar_spawn_with_data(rt, Some(report), 0, &mut pid),
+                REBAR_OK
+            );
+            let data = b"direct";
+            assert_eq!(
+                rebar_send_bytes(
+                    rt,
+                    recorder.node_id,
+                    recorder.local_id,
+                    data.as_ptr(),
+                    data.len()
+                ),
+                REBAR_OK
+            );
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            pid
+        });
+        drop(caller);
+
+        // Arrival order between the two senders is unspecified.
+        let got = [next_payload(&rx), next_payload(&rx)];
+        assert!(got.contains(&rmpv::Value::Binary(b"direct".to_vec())));
+        let mut ran_on_ffi_runtime = vec![0_u8];
+        ran_on_ffi_runtime.extend_from_slice(&spawned.local_id.to_le_bytes());
+        assert!(got.contains(&rmpv::Value::Binary(ran_on_ffi_runtime)));
 
         rebar_runtime_free(rt);
     }

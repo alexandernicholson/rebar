@@ -28,7 +28,9 @@ pub trait Dispatcher: Send + Sync + 'static {
     /// Dispatch `events` to the given `subscribers`.
     ///
     /// Returns any events that could not be dispatched (e.g. because no
-    /// subscriber has remaining demand). These will be buffered by the engine.
+    /// subscriber has remaining demand). These will be buffered by the engine,
+    /// which offers them again from the head of its buffer when demand
+    /// arrives; see [`places_prefix`](Self::places_prefix).
     fn dispatch(
         &mut self,
         events: Vec<rmpv::Value>,
@@ -40,6 +42,20 @@ pub trait Dispatcher: Send + Sync + 'static {
 
     /// Notify the dispatcher that a subscriber has been removed.
     fn cancel(&mut self, _tag: SubscriptionTag) {}
+
+    /// Whether this dispatcher only ever places a prefix of the events it is
+    /// offered: once it leaves an event undispatched, it leaves every later
+    /// one too. Both built-in dispatchers do.
+    ///
+    /// When draining its buffer, the engine first offers events up to the
+    /// subscribers' total pending demand. If demand remains, a dispatcher that
+    /// may place events out of order (for example by key, leaving the head
+    /// for a subscriber without demand) is offered progressively more of the
+    /// buffer, up to all of it. Returning `true` skips that search, which
+    /// cannot place anything more for a prefix dispatcher.
+    fn places_prefix(&self) -> bool {
+        false
+    }
 }
 
 /// The result of a dispatch operation.
@@ -97,8 +113,8 @@ impl Dispatcher for DemandDispatcher {
             }
 
             let take = remaining.len().min(sub.pending_demand);
-            let batch: Vec<rmpv::Value> = remaining.drain(..take).collect();
-            sub.pending_demand -= batch.len();
+            let batch = split_front(&mut remaining, take);
+            sub.pending_demand -= take;
             deliveries.push((sub.tag, batch));
         }
 
@@ -106,6 +122,20 @@ impl Dispatcher for DemandDispatcher {
             deliveries,
             leftover: remaining,
         }
+    }
+
+    fn places_prefix(&self) -> bool {
+        true
+    }
+}
+
+/// Split the first `n` events off `events`, leaving the rest in place. Taking
+/// every event moves the buffer itself instead of copying it into a new one.
+fn split_front(events: &mut Vec<rmpv::Value>, n: usize) -> Vec<rmpv::Value> {
+    if n >= events.len() {
+        std::mem::take(events)
+    } else {
+        events.drain(..n).collect()
     }
 }
 
@@ -115,8 +145,8 @@ impl Dispatcher for DemandDispatcher {
 
 /// Sends every event to every subscribed consumer, ignoring individual demand.
 ///
-/// Each subscriber receives a clone of the entire event batch. Pending demand
-/// is decremented by the number of events delivered.
+/// Every subscriber receives the same event batch. Pending demand is
+/// decremented by the number of events delivered.
 pub struct BroadcastDispatcher;
 
 impl BroadcastDispatcher {
@@ -170,18 +200,27 @@ impl Dispatcher for BroadcastDispatcher {
 
         let take = events.len().min(min_demand);
         let mut remaining = events;
-        let batch: Vec<rmpv::Value> = remaining.drain(..take).collect();
+        let batch = split_front(&mut remaining, take);
 
         let mut deliveries = Vec::with_capacity(subscribers.len());
-        for sub in subscribers.iter_mut() {
-            sub.pending_demand = sub.pending_demand.saturating_sub(batch.len());
-            deliveries.push((sub.tag, batch.clone()));
+        if let Some((last, rest)) = subscribers.split_last_mut() {
+            for sub in rest {
+                sub.pending_demand = sub.pending_demand.saturating_sub(take);
+                deliveries.push((sub.tag, batch.clone()));
+            }
+            // The last subscriber takes the batch itself rather than a copy.
+            last.pending_demand = last.pending_demand.saturating_sub(take);
+            deliveries.push((last.tag, batch));
         }
 
         DispatchResult {
             deliveries,
             leftover: remaining,
         }
+    }
+
+    fn places_prefix(&self) -> bool {
+        true
     }
 }
 
@@ -212,7 +251,7 @@ mod tests {
         assert_eq!(result.deliveries.len(), 1);
         assert_eq!(result.deliveries[0].0, tag);
         assert_eq!(result.deliveries[0].1.len(), 3);
-        assert!(result.leftover.is_empty());
+        assert_eq!(result.leftover, []);
         assert_eq!(subs[0].pending_demand, 2);
     }
 
@@ -237,7 +276,7 @@ mod tests {
         assert_eq!(result.deliveries.len(), 2);
         assert_eq!(result.deliveries[0].1.len(), 3);
         assert_eq!(result.deliveries[1].1.len(), 2);
-        assert!(result.leftover.is_empty());
+        assert_eq!(result.leftover, []);
     }
 
     #[test]
@@ -250,7 +289,7 @@ mod tests {
         }];
 
         let result = dispatcher.dispatch(make_events(5), &mut subs);
-        assert!(result.deliveries.is_empty());
+        assert_eq!(result.deliveries, []);
         assert_eq!(result.leftover.len(), 5);
     }
 
@@ -273,7 +312,7 @@ mod tests {
         let mut dispatcher = DemandDispatcher::new();
         let mut subs: Vec<ConsumerDemand> = vec![];
         let result = dispatcher.dispatch(make_events(5), &mut subs);
-        assert!(result.deliveries.is_empty());
+        assert_eq!(result.deliveries, []);
         assert_eq!(result.leftover.len(), 5);
     }
 
@@ -287,8 +326,8 @@ mod tests {
         }];
 
         let result = dispatcher.dispatch(vec![], &mut subs);
-        assert!(result.deliveries.is_empty());
-        assert!(result.leftover.is_empty());
+        assert_eq!(result.deliveries, []);
+        assert_eq!(result.leftover, []);
     }
 
     // -----------------------------------------------------------------------
@@ -315,7 +354,7 @@ mod tests {
         assert_eq!(result.deliveries.len(), 2);
         assert_eq!(result.deliveries[0].1.len(), 3);
         assert_eq!(result.deliveries[1].1.len(), 3);
-        assert!(result.leftover.is_empty());
+        assert_eq!(result.leftover, []);
     }
 
     #[test]
@@ -328,7 +367,7 @@ mod tests {
         }];
 
         let result = dispatcher.dispatch(make_events(3), &mut subs);
-        assert!(result.deliveries.is_empty());
+        assert_eq!(result.deliveries, []);
         assert_eq!(result.leftover.len(), 3);
     }
 
@@ -342,8 +381,8 @@ mod tests {
         }];
 
         let result = dispatcher.dispatch(vec![], &mut subs);
-        assert!(result.deliveries.is_empty());
-        assert!(result.leftover.is_empty());
+        assert_eq!(result.deliveries, []);
+        assert_eq!(result.leftover, []);
     }
 
     #[test]
@@ -399,6 +438,6 @@ mod tests {
         let result2 = dispatcher.dispatch(result.leftover, &mut subs);
         assert_eq!(result2.deliveries[0].1.len(), 3);
         assert_eq!(result2.deliveries[1].1.len(), 3);
-        assert!(result2.leftover.is_empty());
+        assert_eq!(result2.leftover, []);
     }
 }

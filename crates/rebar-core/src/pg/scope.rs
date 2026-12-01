@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
+use dashmap::mapref::one::RefMut;
+use rustc_hash::FxBuildHasher;
 
 use crate::process::{ProcessId, SendError};
 use crate::router::MessageRouter;
@@ -36,17 +39,30 @@ pub enum PgEvent {
 ///
 /// Groups are organized into scopes to partition the namespace.
 /// Equivalent to Erlang's `pg` module.
+#[derive(Default)]
 pub struct PgScope {
-    groups: DashMap<String, Vec<ProcessId>>,
+    /// Group name -> members; a PID appears once per join.
+    ///
+    /// Keyed by caller-supplied names, so it keeps the default randomly keyed
+    /// `SipHash`: names cannot be chosen to collide.
+    groups: DashMap<Arc<str>, Vec<ProcessId>>,
+    /// Reverse index: PID -> the groups it belongs to, with a membership
+    /// count per group.
+    ///
+    /// Lets [`remove_pid`](Self::remove_pid), which an attached scope runs on
+    /// every process exit, touch only the exiting process's groups instead of
+    /// scanning the whole scope. Every `(group, pid)` membership change updates
+    /// both maps while that group's entry is locked, so they never disagree.
+    /// Lock order is always `groups` before `groups_by_pid`. Keyed by
+    /// runtime-allocated PIDs, so the faster `FxHash` is safe here.
+    groups_by_pid: DashMap<ProcessId, Memberships, FxBuildHasher>,
 }
 
 impl PgScope {
     /// Create a new empty scope.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            groups: DashMap::new(),
-        })
+        Arc::new(Self::default())
     }
 
     // --- Membership ---
@@ -55,18 +71,21 @@ impl PgScope {
     ///
     /// Equivalent to Erlang's `pg:join/3`.
     pub fn join(&self, group: &str, pid: ProcessId) {
-        self.groups
-            .entry(group.to_string())
-            .or_default()
-            .push(pid);
+        let mut members = self.group_mut(group);
+        members.push(pid);
+        self.index_add(members.key(), pid);
     }
 
     /// Add multiple processes to a group.
     pub fn join_many(&self, group: &str, pids: &[ProcessId]) {
-        self.groups
-            .entry(group.to_string())
-            .or_default()
-            .extend_from_slice(pids);
+        if pids.is_empty() {
+            return;
+        }
+        let mut members = self.group_mut(group);
+        members.extend_from_slice(pids);
+        for &pid in pids {
+            self.index_add(members.key(), pid);
+        }
     }
 
     /// Remove one membership of a process from a group.
@@ -77,20 +96,20 @@ impl PgScope {
     /// # Errors
     ///
     /// Returns `PgError::NotJoined` if the process is not a member of the group.
-    #[allow(clippy::option_if_let_else)]
     pub fn leave(&self, group: &str, pid: ProcessId) -> Result<(), PgError> {
-        let mut entry = self.groups.get_mut(group).ok_or(PgError::NotJoined)?;
-        let members = entry.value_mut();
-        if let Some(pos) = members.iter().position(|&p| p == pid) {
-            members.swap_remove(pos);
-            if members.is_empty() {
-                drop(entry);
-                self.groups.remove(group);
-            }
-            Ok(())
-        } else {
-            Err(PgError::NotJoined)
+        let mut members = self.groups.get_mut(group).ok_or(PgError::NotJoined)?;
+        let pos = members
+            .iter()
+            .position(|&p| p == pid)
+            .ok_or(PgError::NotJoined)?;
+        members.swap_remove(pos);
+        self.index_remove(group, pid, false);
+        if members.is_empty() {
+            drop(members);
+            // Re-check under the write lock: a concurrent join may have refilled it.
+            self.groups.remove_if(group, |_, v| v.is_empty());
         }
+        Ok(())
     }
 
     // --- Queries ---
@@ -102,8 +121,7 @@ impl PgScope {
     pub fn get_members(&self, group: &str) -> Vec<ProcessId> {
         self.groups
             .get(group)
-            .map(|entry| entry.value().clone())
-            .unwrap_or_default()
+            .map_or_default(|entry| entry.value().clone())
     }
 
     /// Get members of a group on a specific node.
@@ -111,17 +129,14 @@ impl PgScope {
     /// Equivalent to Erlang's `pg:get_local_members/2`.
     #[must_use]
     pub fn get_local_members(&self, group: &str, node_id: u64) -> Vec<ProcessId> {
-        self.groups
-            .get(group)
-            .map(|entry| {
-                entry
-                    .value()
-                    .iter()
-                    .filter(|p| p.node_id() == node_id)
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.groups.get(group).map_or_default(|entry| {
+            entry
+                .value()
+                .iter()
+                .filter(|p| p.node_id() == node_id)
+                .copied()
+                .collect()
+        })
     }
 
     /// List all groups in this scope.
@@ -129,23 +144,36 @@ impl PgScope {
     /// Equivalent to Erlang's `pg:which_groups/1`.
     #[must_use]
     pub fn which_groups(&self) -> Vec<String> {
-        self.groups.iter().map(|e| e.key().clone()).collect()
+        self.groups
+            .iter()
+            .map(|e| String::from(&**e.key()))
+            .collect()
     }
 
     // --- Lifecycle ---
 
     /// Remove all memberships for a process (called on process death).
+    ///
+    /// A process in no group costs one hash probe; otherwise only the groups
+    /// the process belongs to are touched.
     pub fn remove_pid(&self, pid: ProcessId) {
-        let mut empty_groups = Vec::new();
-        for mut entry in self.groups.iter_mut() {
-            entry.value_mut().retain(|&p| p != pid);
-            if entry.value().is_empty() {
-                empty_groups.push(entry.key().clone());
+        let Some((_, memberships)) = self.groups_by_pid.remove(&pid) else {
+            return;
+        };
+        for group in memberships.into_groups() {
+            let Entry::Occupied(mut members) = self.groups.entry(group) else {
+                continue;
+            };
+            members.get_mut().retain(|&p| p != pid);
+            // A join racing with this call may have re-indexed the group after
+            // the index entry was taken above. The group is locked, so forget
+            // it now to keep both maps in agreement.
+            if self.groups_by_pid.contains_key(&pid) {
+                self.index_remove(members.key(), pid, true);
             }
-        }
-        for group in empty_groups {
-            // Re-check under write lock in case someone joined between iteration
-            self.groups.remove_if(&group, |_, v| v.is_empty());
+            if members.get().is_empty() {
+                members.remove();
+            }
         }
     }
 
@@ -153,9 +181,16 @@ impl PgScope {
     pub fn remove_node(&self, node_id: u64) {
         let mut empty_groups = Vec::new();
         for mut entry in self.groups.iter_mut() {
-            entry.value_mut().retain(|p| p.node_id() != node_id);
-            if entry.value().is_empty() {
-                empty_groups.push(entry.key().clone());
+            let (group, members) = entry.pair_mut();
+            members.retain(|&pid| {
+                let keep = pid.node_id() != node_id;
+                if !keep {
+                    self.index_remove(group, pid, true);
+                }
+                keep
+            });
+            if members.is_empty() {
+                empty_groups.push(Arc::clone(group));
             }
         }
         for group in empty_groups {
@@ -185,17 +220,98 @@ impl PgScope {
     /// Get the number of members in a group.
     #[must_use]
     pub fn member_count(&self, group: &str) -> usize {
-        self.groups
-            .get(group)
-            .map_or(0, |e| e.value().len())
+        self.groups.get(group).map_or(0, |e| e.value().len())
+    }
+
+    // --- Index maintenance ---
+
+    /// Lock `group`'s member list, creating the group if it does not exist.
+    fn group_mut(&self, group: &str) -> RefMut<'_, Arc<str>, Vec<ProcessId>> {
+        if let Some(members) = self.groups.get_mut(group) {
+            return members;
+        }
+        self.groups.entry(Arc::from(group)).or_default()
+    }
+
+    /// Record one more membership of `pid` in `group`.
+    ///
+    /// Call with `group`'s entry locked so both maps change together.
+    fn index_add(&self, group: &Arc<str>, pid: ProcessId) {
+        match self.groups_by_pid.entry(pid) {
+            Entry::Occupied(mut memberships) => memberships.get_mut().add(group),
+            Entry::Vacant(slot) => {
+                slot.insert(Memberships::new(group));
+            }
+        }
+    }
+
+    /// Forget one membership of `pid` in `group`, or all of them if `all`.
+    ///
+    /// Call with `group`'s entry locked so both maps change together.
+    fn index_remove(&self, group: &str, pid: ProcessId, all: bool) {
+        if let Entry::Occupied(mut memberships) = self.groups_by_pid.entry(pid)
+            && memberships.get_mut().remove(group, all)
+        {
+            memberships.remove();
+        }
     }
 }
 
-impl Default for PgScope {
-    fn default() -> Self {
+/// The groups one process belongs to, each with its membership count.
+///
+/// The first group is stored inline, so a process in a single group costs no
+/// allocation beyond its index entry.
+struct Memberships {
+    first: (Arc<str>, usize),
+    rest: Vec<(Arc<str>, usize)>,
+}
+
+impl Memberships {
+    fn new(group: &Arc<str>) -> Self {
         Self {
-            groups: DashMap::new(),
+            first: (Arc::clone(group), 1),
+            rest: Vec::new(),
         }
+    }
+
+    fn add(&mut self, group: &Arc<str>) {
+        if self.first.0 == *group {
+            self.first.1 += 1;
+        } else if let Some((_, count)) = self.rest.iter_mut().find(|(g, _)| g == group) {
+            *count += 1;
+        } else {
+            self.rest.push((Arc::clone(group), 1));
+        }
+    }
+
+    /// Forget one membership in `group`, or all of them if `all`. Returns
+    /// whether the process is left in no group.
+    fn remove(&mut self, group: &str, all: bool) -> bool {
+        if *self.first.0 == *group {
+            if !all && self.first.1 > 1 {
+                self.first.1 -= 1;
+                return false;
+            }
+            return match self.rest.pop() {
+                Some(next) => {
+                    self.first = next;
+                    false
+                }
+                None => true,
+            };
+        }
+        if let Some(pos) = self.rest.iter().position(|(g, _)| **g == *group) {
+            if !all && self.rest[pos].1 > 1 {
+                self.rest[pos].1 -= 1;
+            } else {
+                self.rest.swap_remove(pos);
+            }
+        }
+        false
+    }
+
+    fn into_groups(self) -> impl Iterator<Item = Arc<str>> {
+        std::iter::once(self.first.0).chain(self.rest.into_iter().map(|(group, _)| group))
     }
 }
 
@@ -236,7 +352,7 @@ mod tests {
         let pid = ProcessId::new(1, 1);
         scope.join("workers", pid);
         scope.leave("workers", pid).unwrap();
-        assert!(scope.get_members("workers").is_empty());
+        assert_eq!(scope.get_members("workers"), Vec::<ProcessId>::new());
     }
 
     #[test]
@@ -270,7 +386,7 @@ mod tests {
     #[test]
     fn get_members_empty_group() {
         let scope = PgScope::new();
-        assert!(scope.get_members("nonexistent").is_empty());
+        assert_eq!(scope.get_members("nonexistent"), Vec::<ProcessId>::new());
     }
 
     #[test]
@@ -297,7 +413,7 @@ mod tests {
     #[test]
     fn which_groups_empty_scope() {
         let scope = PgScope::new();
-        assert!(scope.which_groups().is_empty());
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
     }
 
     #[test]
@@ -307,8 +423,8 @@ mod tests {
         scope.join("a", pid);
         scope.join("b", pid);
         scope.remove_pid(pid);
-        assert!(scope.get_members("a").is_empty());
-        assert!(scope.get_members("b").is_empty());
+        assert_eq!(scope.get_members("a"), Vec::<ProcessId>::new());
+        assert_eq!(scope.get_members("b"), Vec::<ProcessId>::new());
     }
 
     #[test]
@@ -330,7 +446,7 @@ mod tests {
         let pid = ProcessId::new(1, 1);
         scope.join("workers", pid);
         scope.leave("workers", pid).unwrap();
-        assert!(scope.which_groups().is_empty());
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
     }
 
     #[test]
@@ -385,5 +501,87 @@ mod tests {
         scope.join("workers", ProcessId::new(1, 1));
         scope.join("workers", ProcessId::new(1, 2));
         assert_eq!(scope.member_count("workers"), 2);
+    }
+
+    #[test]
+    fn remove_pid_after_partial_leave_clears_remaining_membership() {
+        let scope = PgScope::new();
+        let pid = ProcessId::new(1, 1);
+        scope.join("workers", pid);
+        scope.join_many("workers", &[pid]);
+        scope.leave("workers", pid).unwrap();
+        assert_eq!(scope.get_members("workers"), vec![pid]);
+        scope.remove_pid(pid);
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+        assert!(scope.groups_by_pid.is_empty());
+    }
+
+    #[test]
+    fn remove_pid_keeps_other_members_and_their_groups() {
+        let scope = PgScope::new();
+        let pid1 = ProcessId::new(1, 1);
+        let pid2 = ProcessId::new(1, 2);
+        scope.join("a", pid1);
+        scope.join("a", pid2);
+        scope.join("b", pid1);
+        scope.remove_pid(pid1);
+        assert_eq!(scope.get_members("a"), vec![pid2]);
+        assert_eq!(scope.which_groups(), vec!["a"]);
+        scope.remove_pid(pid2);
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+        assert!(scope.groups_by_pid.is_empty());
+    }
+
+    #[test]
+    fn remove_node_then_rejoin_is_tracked_for_remove_pid() {
+        let scope = PgScope::new();
+        let pid = ProcessId::new(1, 1);
+        scope.join("a", pid);
+        scope.join("a", pid);
+        scope.remove_node(1);
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+        assert!(scope.groups_by_pid.is_empty());
+        scope.join("b", pid);
+        scope.remove_pid(pid);
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+        assert!(scope.groups_by_pid.is_empty());
+    }
+
+    #[test]
+    fn join_many_with_no_pids_creates_no_group() {
+        let scope = PgScope::new();
+        scope.join_many("workers", &[]);
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn concurrent_membership_churn_leaves_no_stale_entries() {
+        const THREADS: u64 = 4;
+        const PIDS_PER_THREAD: u64 = 200;
+        let scope = PgScope::new();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let scope = &scope;
+                s.spawn(move || {
+                    let pids: Vec<ProcessId> = (0..PIDS_PER_THREAD)
+                        .map(|i| ProcessId::new(1, t * PIDS_PER_THREAD + i))
+                        .collect();
+                    for (i, &pid) in pids.iter().enumerate() {
+                        // Groups are shared across threads; every pid joins one
+                        // group twice so leave/remove see multiplicity.
+                        let shared = format!("g{}", i % 8);
+                        scope.join(&shared, pid);
+                        scope.join_many(&shared, &[pid]);
+                        scope.join(&format!("h{}", i % 3), pid);
+                        scope.leave(&shared, pid).unwrap();
+                    }
+                    for &pid in &pids {
+                        scope.remove_pid(pid);
+                    }
+                });
+            }
+        });
+        assert_eq!(scope.which_groups(), Vec::<String>::new());
+        assert!(scope.groups_by_pid.is_empty());
     }
 }

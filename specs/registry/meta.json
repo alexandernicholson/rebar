@@ -12,61 +12,61 @@
       "name": "NoLiveRetainedTombstoneTag",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "Registry::merge_delta Add rejects retained tombstones (orset.rs:305-310); Remove tombstones then reap_tag (:339-344, :117-134). Conditional: cap-evicted tombstones are not covered (see NoResurrectionEver)"
+      "rust": "Registry::merge_delta Add rejects retained tombstones (orset.rs:377-381); Remove tombstones then reap_tag (:413-418, :188-198). Conditional: cap-evicted tombstones are not covered (see NoResurrectionEver)"
     },
     {
       "name": "RemoveReapsByTag",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "Registry::merge_delta Remove reaps by tag via reap_tag whatever name it carries (orset.rs:339-344, :117-134)"
+      "rust": "Registry::merge_delta Remove reaps by tag via reap_tag whatever name it carries (orset.rs:413-418, :188-198; tag_names index kept by insert_live/unindex_tag :147-185)"
     },
     {
       "name": "TombstoneBound",
       "kind": "invariant",
       "cfg": "Registry.capbound.cfg",
-      "rust": "Registry::tombstone + enforce_tombstone_cap evict the oldest generation above max_tombstones (orset.rs:93-114, :136-149)"
+      "rust": "Registry::tombstone + enforce_tombstone_cap evict the oldest generation (front of tombstone_order) above max_tombstones (orset.rs:125-144, :212-219)"
     },
     {
       "name": "NoDuplicateTags",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "Registry::merge_delta idempotent Add (orset.rs:318-321); register issues UUID v4 tags (:181)"
+      "rust": "Registry::merge_delta idempotent Add (orset.rs:382-386); register issues UUID v4 tags (:273)"
     },
     {
       "name": "NoTsTie",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "caller precondition: strictly increasing per-node timestamps for Registry::register (orset.rs:181); lookup max_by (:202) and lww_cmp (:350-354) do not break a full (timestamp, node_id) tie; characterized by tests/registry_lww.rs"
+      "rust": "caller precondition: strictly increasing per-node timestamps for Registry::register (orset.rs:273); lookup max_by (:290) and lww_cmp (:424-428) do not break a full (timestamp, node_id) tie; characterized by tests/registry_lww.rs"
     },
     {
       "name": "ConflictWinnerIsLww",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "Registry::merge_delta NameConflict winner/loser via lww_cmp (orset.rs:312-337, :350-354)"
+      "rust": "Registry::merge_delta NameConflict winner/loser via lww_cmp (orset.rs:390-411, :424-428)"
     },
     {
       "name": "ConflictWinnerIsLookupWinner",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "NameConflict.winner is the registration lookup resolves to (orset.rs:24-35, :322-337, :202); holds only under NoTsTie (tests/registry_lww.rs)"
+      "rust": "NameConflict.winner is the registration lookup resolves to (orset.rs:26-37, :395-411, :290); holds only under NoTsTie (tests/registry_lww.rs)"
     },
     {
       "name": "ConflictRecorded",
       "kind": "invariant",
       "cfg": "Registry.safety.cfg",
-      "rust": "Registry::merge_delta records a NameConflict when an accepted Add brings a PID not yet live under the name (its rule: the prior lookup winner has another tag and PID, orset.rs:312-337); register records none (:181)"
+      "rust": "Registry::merge_delta records a NameConflict when an accepted Add brings a PID not yet live under the name (its rule: the prior lookup winner has another tag and PID, orset.rs:390-411); register records none (:273)"
     },
     {
       "name": "NoResurrectionEver",
       "kind": "invariant",
       "cfg": "Registry.cap.cfg",
-      "rust": "known limitation, expected violation: enforce_tombstone_cap eviction (orset.rs:136-149) lets a delayed Add re-add a removed tag (:305-310); no CRDT change in v1"
+      "rust": "known limitation, expected violation: enforce_tombstone_cap eviction (orset.rs:212-219) lets a delayed Add re-add a removed tag (:377-381); no CRDT change in v1"
     },
     {
       "name": "ConvergesWhenQuiescent",
       "kind": "liveness",
       "cfg": "Registry.converge.cfg",
-      "rust": "Registry::generate_deltas full sync + merge_delta (orset.rs:369-387, :303-344): replicas converge on entries and tombstones after quiescence"
+      "rust": "Registry::generate_deltas full sync + merge_delta (orset.rs:443-462, :375-418): replicas converge on entries and tombstones after quiescence"
     }
   ],
   "pass": [

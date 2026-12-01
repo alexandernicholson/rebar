@@ -127,7 +127,7 @@ flowchart TD
 
 ## 4. Message Flow
 
-Messages in Rebar are structs containing a sender `ProcessId`, a `rmpv::Value` payload (MessagePack dynamic value), and a millisecond-precision timestamp. The use of `rmpv::Value` allows messages to carry arbitrary structured data -- strings, integers, maps, arrays, binary blobs -- without requiring a fixed schema.
+Messages in Rebar are structs containing a sender `ProcessId` and a `rmpv::Value` payload (MessagePack dynamic value). The use of `rmpv::Value` allows messages to carry arbitrary structured data -- strings, integers, maps, arrays, binary blobs -- without requiring a fixed schema.
 
 ### Local Messaging
 
@@ -317,47 +317,53 @@ Rebar implements a suite of OTP-inspired behaviors and patterns as modules withi
 
 ### 6.1 GenServer
 
-`GenServer` is a typed stateful server behavior. Implementors define associated types for state, call/cast messages, and replies, then implement callbacks (`init`, `handle_call`, `handle_cast`, `handle_info`, `handle_continue`, `terminate`). The engine runs a biased `tokio::select!` event loop that processes messages in strict priority order.
+`GenServer` is a typed stateful server behavior. Implementors define associated types for state, call/cast messages, and replies, then implement callbacks (`init`, `handle_call`, `handle_cast`, `handle_info`, `handle_continue`, `terminate`). The engine is a single task that reads two sources: one ordered request queue carrying calls and casts in send order, and the process mailbox for `handle_info`. Sys commands and continues run ahead of both.
 
 #### GenServer Event Loop
 
 ```mermaid
 flowchart TD
     START["spawn_gen_server()"] --> INIT["init(&ctx)<br>→ Result&lt;State, String&gt;"]
-    INIT -->|Ok| DRAIN_CONTINUE["Drain continue_rx<br>(try_recv loop)"]
+    INIT -->|Ok| CONT["Run one queued continue<br>(if any)"]
     INIT -->|Err| EXIT_EARLY["Return (cleanup)"]
 
-    DRAIN_CONTINUE --> DRAIN_SYS["Drain sys_rx<br>(try_recv loop)"]
-    DRAIN_SYS --> SUSPENDED{"suspended?"}
+    CONT --> SYS["Run queued sys commands<br>(priority side queue)"]
+    SYS --> SUSPENDED{"suspended?"}
 
-    SUSPENDED -->|Yes| SYS_ONLY["Blocking recv on sys_rx only<br>(calls/casts/info frozen)"]
-    SYS_ONLY -->|Resume| DRAIN_CONTINUE
-    SYS_ONLY -->|Channel closed| TERM["terminate(Normal)"]
+    SUSPENDED -->|Yes| SYS_ONLY["Wait for sys commands only<br>(calls/casts parked in order,<br>info stays in the mailbox)"]
+    SYS_ONLY -->|Resume| CONT
+    SYS_ONLY -->|"All refs dropped"| DRAIN
 
-    SUSPENDED -->|No| SELECT["biased tokio::select!"]
+    SUSPENDED -->|No| NEXT["Next message, in priority order:<br>① parked request<br>② request queue (calls + casts)<br>③ mailbox (info)<br>④ another continue"]
 
-    SELECT -->|"① sys_rx.recv()"| HANDLE_SYS["handle_sys_command()<br>get_state / suspend /<br>resume / get_status"]
-    SELECT -->|"② call_rx.recv()"| HANDLE_CALL["handle_call(msg, from, state)<br>→ Reply via oneshot"]
-    SELECT -->|"③ cast_rx.recv()"| HANDLE_CAST["handle_cast(msg, state)"]
-    SELECT -->|"④ mailbox_rx.recv()"| HANDLE_INFO["handle_info(msg, state)"]
+    NEXT -->|"Call"| HANDLE_CALL["handle_call(msg, from, state)<br>→ Reply via oneshot"]
+    NEXT -->|"Cast"| HANDLE_CAST["handle_cast(msg, state)"]
+    NEXT -->|"Info"| HANDLE_INFO["handle_info(msg, state)"]
+    NEXT -->|"Continue"| HANDLE_CONT["handle_continue(payload, state)"]
 
-    HANDLE_SYS --> DRAIN_CONTINUE
-    HANDLE_CALL --> DRAIN_CONTINUE
-    HANDLE_CAST --> DRAIN_CONTINUE
-    HANDLE_INFO --> DRAIN_CONTINUE
+    HANDLE_CALL --> CONT
+    HANDLE_CAST --> CONT
+    HANDLE_INFO --> CONT
+    HANDLE_CONT --> CONT
 
-    HANDLE_CALL -->|"channel closed"| TERM
-    HANDLE_CAST -->|"channel closed"| TERM
-    HANDLE_INFO -->|"channel closed"| TERM
-
-    TERM --> CLEANUP["table.remove(&pid)"]
+    NEXT -->|"All refs dropped /<br>mailbox closed"| DRAIN["Run queued casts and info<br>(queued calls dropped → ServerDead)"]
+    DRAIN --> TERM["terminate(Normal)"]
+    TERM --> CLEANUP["cleanup_process(pid)<br>(also after a panic)"]
+    EXIT_EARLY --> CLEANUP
 
     style EXIT_EARLY fill:#e74c3c,color:#fff
     style TERM fill:#95a5a6,color:#fff
     style CLEANUP fill:#95a5a6,color:#fff
 ```
 
-The priority ordering is: **sys commands > continue > calls > casts > info**. Sys commands (suspend, resume, get_state, get_status) are always processed first. Continue messages (`ctx.continue_with(payload)`) are drained via `try_recv` before re-entering the select loop, matching Elixir's semantics where `handle_continue` runs before the next mailbox message. Calls have priority over casts because calls carry timeouts and callers are blocked waiting.
+Ordering rules:
+- **Calls and casts share one FIFO queue**, so a call never overtakes a cast sent earlier by the same sender. Enqueueing never waits; a call's timeout covers the wait for its reply. A queued call whose caller has already given up (timed out or dropped the call) is skipped: its `handle_call` never runs.
+- **Sys commands** (suspend, resume, get_state, get_status) go to a small side queue that the loop checks before every message, so they run ahead of any backlog. A marker on the request queue wakes an idle server.
+- **Continues** (`ctx.continue_with(payload)`): at most one runs before each message, matching Elixir's semantics where `handle_continue` runs before the next mailbox message. Further continues run only while nothing else is waiting, so a continue that keeps re-queuing itself cannot starve calls, casts or sys commands.
+- **Info** is taken from the mailbox when no request is waiting.
+- **While suspended**, only sys commands run. Calls and casts are parked in arrival order and replayed first on resume; info stays in the mailbox.
+
+The loop runs in a single task. A panicking callback is caught at the task's poll boundary and reported, and every exit path (return, panic, runtime shutdown) goes through `cleanup_process`, so monitors receive `DOWN` and names are released.
 
 Key types:
 - **`GenServer` trait** -- associated types `State`, `Call`, `Cast`, `Reply`; callbacks `init`, `handle_call`, `handle_cast`, `handle_info`, `handle_continue`, `terminate`
@@ -533,31 +539,41 @@ Key types:
 
 ### 6.5 Timer
 
-`Timer` provides `send_after` and `send_interval` for delayed and periodic message delivery, plus `apply_after` and `apply_interval` for delayed function execution. Each timer spawns a `tokio::spawn` task and wraps its `AbortHandle` in a `TimerRef` for cancellation.
+`Timer` provides `send_after` and `send_interval` for delayed and periodic message delivery, plus `apply_after` and `apply_interval` for delayed function execution. Each returns a `TimerRef` for cancellation, backed by one of two mechanisms:
 
-#### Timer Cancellation via AbortHandle
+- **`send_after`** queues an entry on its tokio runtime's timer service: one deadline heap and one driver task per runtime, started on first use. No task is spawned per timer, and cancelling one is a single atomic store. Cancelled entries are dropped lazily, when they reach the front of the heap or in a sweep once they may make up half of it.
+- **`send_interval`, `send_interval_owned`, `apply_after` and `apply_interval`** each spawn a `tokio::spawn` task and wrap its `AbortHandle`.
+
+#### Timer Cancellation
 
 ```mermaid
 flowchart LR
     subgraph create["Creation"]
         SA["send_after(router, from, dest, payload, delay)"]
-        SI["send_interval(router, from, dest, payload, interval)"]
+        SI["send_interval / send_interval_owned"]
         AA["apply_after(delay, f)"]
         AI["apply_interval(interval, f)"]
     end
 
-    subgraph tokio["tokio runtime"]
-        TASK["tokio::spawn(async { sleep → route/execute })"]
+    subgraph service["per-runtime timer service"]
+        HEAP["deadline heap entry"]
+        DRIVER["driver task: sleep until the earliest deadline, route due messages"]
+    end
+
+    subgraph tokio["task per timer"]
+        TASK["tokio::spawn(async { sleep or tick → route/execute })"]
         ABORT["JoinHandle::abort_handle()"]
     end
 
     subgraph handle["TimerRef"]
-        WRAP["TimerRef { abort_handle }"]
-        CANCEL["cancel() → abort_handle.abort()"]
-        FINISHED["is_finished() → abort_handle.is_finished()"]
+        WRAP["TimerRef (entry state or abort handle)"]
+        CANCEL["cancel() → mark the entry cancelled, or abort the task"]
+        FINISHED["is_finished() → entry fired/cancelled, or task finished"]
     end
 
-    SA --> TASK
+    SA --> HEAP
+    DRIVER --> HEAP
+    HEAP --> WRAP
     SI --> TASK
     AA --> TASK
     AI --> TASK
@@ -567,20 +583,21 @@ flowchart LR
     WRAP --> FINISHED
 ```
 
-`send_interval` skips the immediate first tick of `tokio::time::interval` and automatically stops if `router.route()` returns `Err` (destination process is dead). Cancellation via `TimerRef::cancel()` is idempotent -- calling it multiple times is safe. The `TimerRef` is `Clone`, and clones share the same underlying `AbortHandle`.
+The driver task routes every due `send_after` message itself, so a runtime's message timers share one task. Timers with equal deadlines fire in creation order. When the runtime shuts down, pending `send_after` timers are dropped and report `is_finished() == true`, as a dropped task would. `send_interval` skips the immediate first tick of `tokio::time::interval` and automatically stops if `router.route()` returns `Err` (destination process is dead). `send_interval_owned` also registers its task with the process table, which aborts the task when the owner exits; the registration is released as soon as the task ends. Cancellation via `TimerRef::cancel()` is idempotent -- calling it multiple times is safe. The `TimerRef` is `Clone`, and clones share the same underlying timer.
 
 `GenServerContext` integrates timers directly: `ctx.send_after(dest, payload, delay)` and `ctx.send_interval(dest, payload, interval)` create timers using the server's router, returning `Option<TimerRef>`.
 
 ### 6.6 Process Groups (pg)
 
-`PgScope` implements named process groups, modeled after Erlang's `pg` module. Groups are organized into scopes to partition the namespace. The underlying data structure is a `DashMap<String, Vec<ProcessId>>`, providing lock-free concurrent access.
+`PgScope` implements named process groups, modeled after Erlang's `pg` module. Groups are organized into scopes to partition the namespace. Each scope holds two sharded `DashMap`s. `groups` maps a group name (`Arc<str>`) to its members (`Vec<ProcessId>`, one entry per join) and uses the default randomly keyed SipHash, so caller-chosen group names cannot be crafted to collide. The reverse index `groups_by_pid` maps a `ProcessId` to each group the process is in, with its membership count, and uses the faster FxHash because PIDs are allocated by the runtime. Every membership change updates both maps while that group's entry is locked, so `remove_pid`, which an attached scope runs on every process exit, touches only the exiting process's groups; a process in no group costs one hash probe.
 
 #### Process Group Structure
 
 ```mermaid
 flowchart TD
     subgraph scope["PgScope"]
-        GROUPS["groups: DashMap&lt;String, Vec&lt;ProcessId&gt;&gt;"]
+        GROUPS["groups: DashMap&lt;Arc&lt;str&gt;, Vec&lt;ProcessId&gt;&gt;"]
+        INDEX["groups_by_pid: DashMap&lt;ProcessId, (group, count) list&gt; (reverse index)"]
 
         subgraph g1["&quot;workers&quot;"]
             P1["&lt;1.1&gt;"]
@@ -613,7 +630,7 @@ A process can join the same group multiple times (each join adds a separate entr
 
 ### 6.7 Sys Debug
 
-The `sys` module provides GenServer introspection without stopping or restarting the process, modeled after Erlang's `:sys` module. Sys commands are injected into the GenServer event loop at the highest priority via a dedicated `mpsc` channel.
+The `sys` module provides GenServer introspection without stopping or restarting the process, modeled after Erlang's `:sys` module. Sys commands go to a per-server side queue that the event loop checks before every message, so they run ahead of queued calls, casts and info. A marker on the request queue wakes an idle server.
 
 #### Sys Command Priority
 
@@ -626,29 +643,29 @@ flowchart TD
         STAT["sys_get_status(timeout)"]
     end
 
-    subgraph channel["sys_tx: mpsc::Sender&lt;SysCommand&gt;"]
+    subgraph queue["Sys side queue (pending flag + queue of SysCommand)"]
         CMD["SysCommand::<br>GetState(getter) |<br>Suspend(reply) |<br>Resume(reply) |<br>GetStatus(reply)"]
     end
 
-    subgraph loop["GenServer event loop (biased select)"]
-        PRIO["① sys_rx.recv()  ← highest priority"]
-        CALL["② call_rx.recv()"]
-        CAST["③ cast_rx.recv()"]
-        INFO["④ mailbox_rx.recv()"]
+    subgraph loop["GenServer event loop"]
+        PRIO["① sys queue ← checked before every message"]
+        REQ["② request queue (calls + casts, in send order)"]
+        INFO["③ mailbox_rx (info)"]
     end
 
     external --> CMD --> PRIO
+    external -.->|"wake marker"| REQ
 
     subgraph suspended["Suspended state"]
-        ONLY_SYS["Only sys commands processed<br>calls/casts/info frozen"]
-        RESUME_CMD["Resume → break out of<br>suspended loop"]
+        ONLY_SYS["Only sys commands processed<br>calls/casts parked in order,<br>info stays in the mailbox"]
+        RESUME_CMD["Resume → replay parked<br>requests, then carry on"]
     end
 
     PRIO -->|"Suspend"| suspended
     RESUME_CMD --> PRIO
 ```
 
-`sys_get_state` uses a type-erased getter: the caller sends a `Box<dyn FnOnce(&S::State)>` closure that clones the state and sends it back via a `oneshot`. This avoids requiring `S::State: Any` -- only `Clone` is needed.
+`sys_get_state` uses a type-erased getter: the caller sends a `Box<dyn FnOnce(&S::State)>` closure that clones the state and sends it back via a `oneshot`. This avoids requiring `S::State: Any` -- only `Clone` is needed. Sys calls never wait to enqueue; their timeout covers the reply. When the server stops, any queued sys commands are dropped and their callers get `CallError::ServerDead`.
 
 Key types:
 - **`ProcessStatus`** -- `pid`, `status` (Running/Suspended), `debug` (DebugOpts), `state_description`
@@ -1021,7 +1038,7 @@ The `TransportConnector` trait abstracts the transport implementation, allowing 
 
 Rebar includes a QUIC transport implementation (`rebar-cluster::transport::quic`) built on [quinn](https://docs.rs/quinn) 0.11. Key design decisions:
 
-- **Stream-per-frame model.** Each `send()` opens a new unidirectional QUIC stream, writes a 4-byte big-endian length prefix followed by the encoded frame, then finishes the stream. Each `recv()` accepts a unidirectional stream and reads the length-prefixed frame. This avoids head-of-line blocking between independent messages.
+- **Persistent frame streams, gated per connection.** Frames travel as a 4-byte big-endian length prefix followed by the encoded frame. A connection starts with one unidirectional stream per frame, the layout every release reads. Each side announces in a QUIC datagram that it reads many frames per stream. Once a sender sees its peer's announcement, all later frames share one long-lived stream, which avoids per-frame stream setup. Nodes on older releases never announce and keep receiving one frame per stream, so rolling upgrades lose no messages. `recv()` reads each inbound stream to its end before taking the next, which keeps frames in order with either layout. `close()` waits up to one second for frames already written to be acknowledged.
 - **Self-signed certificates.** `generate_self_signed_cert()` uses [rcgen](https://docs.rs/rcgen) to produce a DER certificate, PKCS8 private key, and SHA-256 fingerprint (`CertHash = [u8; 32]`).
 - **Fingerprint verification.** `FingerprintVerifier` implements `rustls::client::danger::ServerCertVerifier` to verify the remote certificate's SHA-256 hash matches the expected value. No CA trust chain is needed.
 - **SWIM integration.** The `cert_hash` field on `Member` and `GossipUpdate::Alive` allows nodes to exchange certificate fingerprints via gossip, enabling automatic QUIC connection establishment.

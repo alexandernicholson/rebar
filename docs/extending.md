@@ -33,6 +33,14 @@ use rebar_cluster::transport::TransportError;
 #[async_trait]
 pub trait TransportConnection: Send + Sync {
     async fn send(&mut self, frame: &Frame) -> Result<(), TransportError>;
+    /// Send several queued frames, coalescing them into as few writes as the
+    /// transport allows. The default sends each frame with `send`.
+    async fn send_batch(&mut self, frames: &[Frame]) -> Result<(), TransportError> {
+        for frame in frames {
+            self.send(frame).await?;
+        }
+        Ok(())
+    }
     async fn recv(&mut self) -> Result<Frame, TransportError>;
     async fn close(&mut self) -> Result<(), TransportError>;
 }
@@ -73,7 +81,7 @@ You are free to use a different framing scheme for your transport (e.g., QUIC's 
 
 ### Example: QUIC Transport (Built-in)
 
-Rebar ships with a QUIC transport in `rebar_cluster::transport::quic`. It demonstrates the stream-per-frame pattern:
+Rebar ships with a QUIC transport in `rebar_cluster::transport::quic`. It carries length-prefixed frames on long-lived streams, falling back to one stream per frame for peers on older releases:
 
 ```rust
 use rebar_cluster::transport::quic::{QuicTransport, generate_self_signed_cert, QuicTransportConnector};
@@ -94,7 +102,8 @@ let mut mgr = ConnectionManager::new(Box::new(connector));
 ```
 
 Key implementation patterns to follow if building a custom transport:
-- **Stream-per-frame:** QUIC opens a new unidirectional stream per `send()`, avoiding head-of-line blocking
+- **Persistent streams with a compatible fallback:** a QUIC connection starts with one unidirectional stream per frame, the layout every release reads. It moves to a single long-lived stream only after the peer announces support in a datagram, so peers on older releases keep working.
+- **Batching:** override `send_batch` to write a whole batch at once, as the TCP and QUIC transports do. The connection manager hands each peer's queued frames to it.
 - **Length-prefixed framing:** 4-byte big-endian length prefix before encoded frame bytes
 - **Certificate verification:** Custom `rustls::client::danger::ServerCertVerifier` for fingerprint-based auth
 

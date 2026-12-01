@@ -11,22 +11,6 @@ const libName = Deno.build.os === "darwin"
 const libPath = Deno.env.get("REBAR_LIB_PATH") ?? libName;
 
 export const lib = Deno.dlopen(libPath, {
-  rebar_msg_create: {
-    parameters: ["buffer", "usize"],
-    result: "pointer",
-  },
-  rebar_msg_data: {
-    parameters: ["pointer"],
-    result: "pointer",
-  },
-  rebar_msg_len: {
-    parameters: ["pointer"],
-    result: "usize",
-  },
-  rebar_msg_free: {
-    parameters: ["pointer"],
-    result: "void",
-  },
   rebar_runtime_new: {
     parameters: ["u64"],
     result: "pointer",
@@ -35,12 +19,12 @@ export const lib = Deno.dlopen(libPath, {
     parameters: ["pointer"],
     result: "void",
   },
-  rebar_spawn: {
-    parameters: ["pointer", "function", "buffer"],
+  rebar_spawn_with_data: {
+    parameters: ["pointer", "function", "u64", "buffer"],
     result: "i32",
   },
-  rebar_send: {
-    parameters: ["pointer", { struct: ["u64", "u64"] }, "pointer"],
+  rebar_send_bytes: {
+    parameters: ["pointer", "u64", "u64", "buffer", "usize"],
     result: "i32",
   },
   rebar_register: {
@@ -51,14 +35,14 @@ export const lib = Deno.dlopen(libPath, {
     parameters: ["pointer", "buffer", "usize", "buffer"],
     result: "i32",
   },
-  rebar_send_named: {
-    parameters: ["pointer", "buffer", "usize", "pointer"],
+  rebar_send_named_bytes: {
+    parameters: ["pointer", "buffer", "usize", "buffer", "usize"],
     result: "i32",
   },
 });
 
-// Callback definition for rebar_spawn
+// Callback definition for rebar_spawn_with_data: (pid, user data)
 export const processCallbackDef = {
-  parameters: [{ struct: ["u64", "u64"] }],
+  parameters: [{ struct: ["u64", "u64"] }, "u64"],
   result: "void",
 } as const;

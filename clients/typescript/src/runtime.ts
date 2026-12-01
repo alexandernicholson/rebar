@@ -1,5 +1,5 @@
 import { checkError } from "./errors.ts";
-import { lib } from "./ffi.ts";
+import { lib, processCallbackDef } from "./ffi.ts";
 import { Pid } from "./types.ts";
 import type { Actor } from "./actor.ts";
 
@@ -36,13 +36,20 @@ export class Context {
   }
 }
 
-// deno-lint-ignore no-explicit-any
-type AnyCallback = Deno.UnsafeCallback<any>;
+type ProcessCallback = Deno.UnsafeCallback<typeof processCallbackDef>;
 
 /** Manages a Rebar actor runtime. Implements Disposable for `using`. */
 export class Runtime implements Disposable {
   private ptr: Deno.PointerValue;
-  private callbacks: AnyCallback[] = [];
+  /**
+   * Actors whose process has not started yet, keyed by the user data handed
+   * to rebar_spawn_with_data. The trampoline removes an entry when its
+   * process starts, so this only holds actors still waiting to start.
+   */
+  private pending = new Map<bigint, Actor>();
+  private nextKey = 0n;
+  /** One C callback serves every spawn of this runtime (created on first use). */
+  private trampoline: ProcessCallback | null = null;
 
   constructor(nodeId: number | bigint = 1n) {
     this.ptr = lib.symbols.rebar_runtime_new(BigInt(nodeId));
@@ -56,10 +63,10 @@ export class Runtime implements Disposable {
     if (this.ptr !== null) {
       lib.symbols.rebar_runtime_free(this.ptr);
       this.ptr = null;
-      for (const cb of this.callbacks) {
-        cb.close();
-      }
-      this.callbacks = [];
+      // No callback runs once the runtime is freed.
+      this.trampoline?.close();
+      this.trampoline = null;
+      this.pending.clear();
     }
   }
 
@@ -69,21 +76,14 @@ export class Runtime implements Disposable {
 
   /** Send a message to a process by PID. */
   send(dest: Pid, data: Uint8Array): void {
-    const msg = lib.symbols.rebar_msg_create(
+    const rc = lib.symbols.rebar_send_bytes(
+      this.ptr,
+      dest.nodeId,
+      dest.localId,
       data as BufferSource,
       BigInt(data.byteLength),
     );
-    try {
-      const pidBuf = new BigUint64Array([BigInt(dest.nodeId), BigInt(dest.localId)]);
-      const rc = lib.symbols.rebar_send(
-        this.ptr,
-        pidBuf as unknown as BufferSource,
-        msg,
-      );
-      checkError(rc);
-    } finally {
-      lib.symbols.rebar_msg_free(msg);
-    }
+    checkError(rc);
   }
 
   /** Register a name for a PID. */
@@ -116,64 +116,57 @@ export class Runtime implements Disposable {
   /** Send a message to a named process. */
   sendNamed(name: string, data: Uint8Array): void {
     const nameBytes = new TextEncoder().encode(name);
-    const msg = lib.symbols.rebar_msg_create(
+    const rc = lib.symbols.rebar_send_named_bytes(
+      this.ptr,
+      nameBytes as BufferSource,
+      BigInt(nameBytes.byteLength),
       data as BufferSource,
       BigInt(data.byteLength),
     );
-    try {
-      const rc = lib.symbols.rebar_send_named(
-        this.ptr,
-        nameBytes as BufferSource,
-        BigInt(nameBytes.byteLength),
-        msg,
-      );
-      checkError(rc);
-    } finally {
-      lib.symbols.rebar_msg_free(msg);
-    }
+    checkError(rc);
   }
 
   /** Spawn a new process backed by the given Actor. */
   spawnActor(actor: Actor): Pid {
     const pidBuf = new BigUint64Array(2);
-    const runtimeRef = this;
-
-    const callback = new Deno.UnsafeCallback(
-      {
-        parameters: [{ struct: ["u64", "u64"] }],
-        result: "void",
-      } as const,
-      // deno-lint-ignore no-explicit-any
-      (pidStruct: any) => {
-        // Deno passes struct parameters as a Uint8Array containing the raw bytes.
-        // We need to reinterpret as BigUint64Array to read the two u64 fields.
-        let nodeId: bigint;
-        let localId: bigint;
-        if (pidStruct instanceof BigUint64Array) {
-          nodeId = pidStruct[0];
-          localId = pidStruct[1];
-        } else if (pidStruct instanceof Uint8Array) {
-          const view = new DataView(pidStruct.buffer);
-          nodeId = view.getBigUint64(0, true);
-          localId = view.getBigUint64(8, true);
-        } else {
-          // Fallback: treat as BigUint64Array-like
-          nodeId = BigInt(pidStruct[0]);
-          localId = BigInt(pidStruct[1]);
-        }
-        const pid = new Pid(nodeId, localId);
-        const ctx = new Context(pid, runtimeRef);
-        actor.handleMessage(ctx, null);
-      },
-    );
-    this.callbacks.push(callback);
-
-    const rc = lib.symbols.rebar_spawn(
+    const key = ++this.nextKey;
+    this.pending.set(key, actor);
+    const rc = lib.symbols.rebar_spawn_with_data(
       this.ptr,
-      callback.pointer,
+      this.processTrampoline().pointer,
+      key,
       pidBuf as unknown as BufferSource,
     );
+    if (rc !== 0) {
+      // The callback never runs when spawning fails.
+      this.pending.delete(key);
+    }
     checkError(rc);
     return new Pid(pidBuf[0], pidBuf[1]);
+  }
+
+  /** The C callback shared by every spawn of this runtime. */
+  private processTrampoline(): ProcessCallback {
+    this.trampoline ??= new Deno.UnsafeCallback(
+      processCallbackDef,
+      (pidStruct: Uint8Array, key: bigint) => {
+        const actor = this.pending.get(key);
+        if (actor === undefined) return;
+        this.pending.delete(key);
+        // Deno passes a struct parameter as a Uint8Array of its raw bytes:
+        // two little-endian u64 fields (node_id, local_id).
+        const view = new DataView(
+          pidStruct.buffer,
+          pidStruct.byteOffset,
+          pidStruct.byteLength,
+        );
+        const pid = new Pid(
+          view.getBigUint64(0, true),
+          view.getBigUint64(8, true),
+        );
+        actor.handleMessage(new Context(pid, this), null);
+      },
+    );
+    return this.trampoline;
   }
 }

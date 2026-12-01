@@ -7,6 +7,11 @@ use bench_common::{
 };
 use tokio::net::TcpListener;
 
+// rebar-core leaves the allocator to the application; bench servers use
+// mimalloc (both stacks, so the comparison stays like for like).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Clone)]
 struct AppState {
     client: reqwest::Client,

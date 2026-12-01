@@ -106,11 +106,11 @@ impl NodeDrain {
             incarnation,
         });
 
-        let names_before = registry.registered().len();
+        let names_before = registry.len();
         registry.remove_by_node(node_id);
-        let names_after = registry.registered().len();
+        let names_after = registry.len();
 
-        names_before - names_after
+        names_before.saturating_sub(names_after)
     }
 
     /// Drain in-flight outbound messages.
@@ -148,7 +148,8 @@ impl NodeDrain {
 
             match tokio::time::timeout(remaining, remote_rx.recv()).await {
                 Ok(Some(crate::router::RouterCommand::Send { node_id, frame })) => {
-                    match connection_manager.route(node_id, &frame).await {
+                    // The command owns its frame; move it into the peer queue.
+                    match connection_manager.route_owned_settled(node_id, frame).await {
                         Ok(()) => delivered += 1,
                         // A route error means the message was NOT delivered;
                         // count it as undrained rather than as drained.
@@ -166,8 +167,10 @@ impl NodeDrain {
         }
 
         // On timeout, account for whatever is still buffered as undrained.
+        // `take_queued` never parks the thread on a send still in flight; such
+        // a frame stays queued instead of being counted here.
         if timed_out {
-            while remote_rx.try_recv().is_ok() {
+            while crate::connection::manager::take_queued(remote_rx).is_some() {
                 undrained += 1;
             }
         }

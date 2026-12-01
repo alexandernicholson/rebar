@@ -280,7 +280,7 @@ def send(self, dest: Pid, data: bytes) -> None
 
 **Notes:**
 - The data is copied into Rust-owned memory. The caller retains ownership of the bytes object.
-- The underlying C message is created and freed within the same call.
+- The send is a single FFI call (`rebar_send_bytes`); no intermediate C message is created.
 
 **Example:**
 
@@ -408,8 +408,8 @@ def spawn_actor(self, actor: Actor) -> Pid
 **Returns:** The `Pid` of the newly spawned process.
 
 **Notes:**
-- The runtime keeps a reference to the callback to prevent garbage collection.
-- The startup call (`msg is None`) executes synchronously during spawn.
+- All spawns of a runtime share one `ctypes` callback; the actor is held only until its process starts (see [Actors](#actors) below).
+- The startup call (`msg is None`) runs on a runtime worker thread, possibly before `spawn_actor` returns.
 
 **Example:**
 
@@ -570,11 +570,11 @@ with Runtime(node_id=1) as rt:
 
 ### Messages
 
-Messages are created from Python `bytes` objects. The `ctypes` layer copies the data into a C-side message, sends it, and frees the C message within the same method call (via a `try`/`finally` block). The caller's `bytes` object is never modified.
+Messages are created from Python `bytes` objects. Each send is a single `ctypes` call (`rebar_send_bytes` / `rebar_send_named_bytes`) that borrows the `bytes` buffer for the duration of the call; the Rust side copies it once into the message. The caller's `bytes` object is never modified.
 
 ### Actors
 
-When you call `spawn_actor`, the runtime stores a reference to the `ctypes` callback wrapper in an internal list. This prevents the garbage collector from collecting the callback while the runtime is alive. The actor object itself is captured by the callback closure and lives as long as the callback does.
+Each runtime creates one `ctypes` callback (a trampoline) and keeps it alive until the runtime is closed. `spawn_actor` records the actor in a table of not-yet-started actors under a key that is passed through `rebar_spawn_with_data`; when the process starts, the trampoline removes the actor from the table and calls its `handle_message`. The runtime therefore does not keep actors alive after their process has started (other than the most recently spawned one), and `close` drops any actor whose process never started.
 
 ### Thread Safety
 

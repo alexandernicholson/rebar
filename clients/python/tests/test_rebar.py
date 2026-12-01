@@ -1,5 +1,10 @@
 """Tests for the Rebar Python client."""
 
+import gc
+import threading
+import time
+import weakref
+
 import pytest
 from rebar import Actor, Context, NotFoundError, Pid, Runtime, SendError
 
@@ -72,3 +77,29 @@ class TestActor:
             pid = rt.spawn_actor(actor)
             assert pid.node_id == 1
             assert pid.local_id > 0
+
+
+class StartedActor(Actor):
+    def __init__(self):
+        self.started = threading.Event()
+
+    def handle_message(self, ctx: Context, msg: bytes | None) -> None:
+        self.started.set()
+
+
+class TestActorLifetime:
+    def test_started_actor_is_not_retained_by_the_runtime(self):
+        with Runtime(node_id=1) as rt:
+            first = StartedActor()
+            ref = weakref.ref(first)
+            rt.spawn_actor(first)
+            assert first.started.wait(timeout=5)
+            second = StartedActor()
+            rt.spawn_actor(second)
+            assert second.started.wait(timeout=5)
+            del first
+            deadline = time.monotonic() + 5
+            while ref() is not None and time.monotonic() < deadline:
+                gc.collect()
+                time.sleep(0.01)
+            assert ref() is None

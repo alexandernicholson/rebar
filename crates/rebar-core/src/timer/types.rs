@@ -1,35 +1,62 @@
 use std::fmt;
+use std::sync::Arc;
+
+use tokio::task::AbortHandle;
+
+use super::service::TimerState;
 
 /// An opaque reference to a running timer. Can be used to cancel the timer.
 ///
 /// Equivalent to Erlang's `TRef` returned by `:timer` functions.
 #[derive(Clone)]
 pub struct TimerRef {
-    abort_handle: tokio::task::AbortHandle,
+    inner: Inner,
+}
+
+#[derive(Clone)]
+enum Inner {
+    /// A timer running as a task of its own.
+    Task(AbortHandle),
+    /// A message timer held by the runtime's timer service.
+    Scheduled(Arc<TimerState>),
 }
 
 impl TimerRef {
-    pub(crate) const fn new(abort_handle: tokio::task::AbortHandle) -> Self {
-        Self { abort_handle }
+    pub(crate) const fn new(abort_handle: AbortHandle) -> Self {
+        Self {
+            inner: Inner::Task(abort_handle),
+        }
+    }
+
+    pub(crate) const fn scheduled(state: Arc<TimerState>) -> Self {
+        Self {
+            inner: Inner::Scheduled(state),
+        }
     }
 
     /// Cancel this timer. If the timer has already fired or been cancelled,
     /// this is a no-op.
     pub fn cancel(&self) {
-        self.abort_handle.abort();
+        match &self.inner {
+            Inner::Task(abort_handle) => abort_handle.abort(),
+            Inner::Scheduled(state) => state.cancel(),
+        }
     }
 
-    /// Returns true if the timer task has finished (fired or cancelled).
+    /// Returns true once the timer has finished (fired or been cancelled).
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.abort_handle.is_finished()
+        match &self.inner {
+            Inner::Task(abort_handle) => abort_handle.is_finished(),
+            Inner::Scheduled(state) => state.is_finished(),
+        }
     }
 }
 
 impl fmt::Debug for TimerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimerRef")
-            .field("finished", &self.abort_handle.is_finished())
+            .field("finished", &self.is_finished())
             .finish()
     }
 }

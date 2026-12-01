@@ -110,6 +110,12 @@ pub enum TimeoutKind {
 /// Result of handling an event in the state machine.
 ///
 /// Determines the next state, data, and any actions to execute.
+///
+/// The engine stores the `data` a variant returns in place of the current
+/// data. `handle_event` already holds the data as `&mut`, so mutate it there
+/// and either return [`KeepStateAndData`](Self::KeepStateAndData) or move it
+/// out with `std::mem::take(data)` (`std::mem::replace` if `Data` has no
+/// `Default`). Returning `data.clone()` copies all of `Data` on every event.
 pub enum TransitionResult<State, Data, Reply> {
     /// Transition to a new state with new data.
     NextState {

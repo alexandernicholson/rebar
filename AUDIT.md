@@ -140,7 +140,7 @@ node sticks and marches to `Dead`. Result: healthy nodes permanently evicted
 under transient load; their registry entries get reaped, names point nowhere.
 
 ### C12. OR-Set registry split-brain silently clobbers a live PID  [R]
-`registry/orset.rs:49-78`: `register` unconditionally pushes; resolution is pure
+`registry/orset.rs:273-298`: `register` unconditionally pushes; resolution is pure
 last-writer-wins by `(timestamp, node_id)`. Two nodes registering the same name
 during a partition both keep a live entry; after merge, `lookup` returns one and
 silently discards the other — but *both* processes are alive and each thinks it
@@ -148,7 +148,7 @@ owns the name. User data sent to two different processes for one logical name;
 the loser is orphaned with no notification.
 
 ### C13. OR-Set full-sync `Remove` uses an empty name and never reaps the live entry  [R]
-`registry/orset.rs:161-208`: `generate_deltas` emits tombstones as
+`registry/orset.rs:443-462`, `:413-418`: `generate_deltas` emits tombstones as
 `Remove{name:"", tag}`, and `merge_delta(Remove)` looks up `entries[""]` — which
 is empty — so a peer that learned a name via full-sync keeps resolving it to the
 (now unregistered, dead) PID forever. Registry never converges; silent wrong
@@ -227,7 +227,7 @@ Distributed correctness / growth
 - SWIM gossip queue is unbounded and never coalesces by node → never converges
   under churn + slow memory leak. [R]
 - OR-Set tombstone set grows without bound and is re-broadcast on every full
-  sync (orset.rs:32). [R]
+  sync (orset.rs:56). [R]
 
 Robustness
 - Exit-hook panic inside `CleanupGuard::drop` *during* a panic unwind →

@@ -64,7 +64,7 @@ map.insert(pid, "worker");
 
 ### `Message`
 
-An envelope carrying a MessagePack payload between processes. Automatically stamped with a millisecond-precision Unix timestamp on creation.
+An envelope carrying a MessagePack payload between processes.
 
 #### Definition
 
@@ -73,16 +73,15 @@ An envelope carrying a MessagePack payload between processes. Automatically stam
 pub struct Message {
     from: ProcessId,
     payload: rmpv::Value,
-    timestamp: u64,
 }
 ```
 
 #### Methods
 
-- `new(from: ProcessId, payload: rmpv::Value) -> Self` -- Create a message. The `timestamp` field is set to the current time in milliseconds since the Unix epoch.
+- `new(from: ProcessId, payload: rmpv::Value) -> Self` -- Create a message.
 - `from(&self) -> ProcessId` -- Return the sender's PID.
 - `payload(&self) -> &rmpv::Value` -- Return a reference to the MessagePack payload.
-- `timestamp(&self) -> u64` -- Return the creation timestamp (ms since epoch).
+- `into_payload(self) -> rmpv::Value` -- Consume the message and return its payload without cloning.
 
 #### Example
 
@@ -94,7 +93,6 @@ let msg = Message::new(from, rmpv::Value::String("hello".into()));
 
 assert_eq!(msg.from(), from);
 assert_eq!(msg.payload().as_str(), Some("hello"));
-assert!(msg.timestamp() > 0);
 ```
 
 ---
@@ -550,7 +548,10 @@ pub struct Runtime {
 - `node_id(&self) -> u64` -- Return this runtime's node ID.
 - `table(&self) -> &Arc<ProcessTable>` -- Return a reference to the runtime's process table.
 - `async spawn<F, Fut>(&self, handler: F) -> ProcessId` -- Spawn a new process. Returns the new process's PID immediately. The handler runs as an async task and receives a `ProcessContext`. Panics in the handler are caught and do not crash the runtime. The process is automatically removed from the table when the handler completes.
+- `spawn_now<F, Fut>(&self, handler: F) -> ProcessId` -- Synchronous form of `spawn` for callers outside an async context (e.g. FFI). Must be called inside a Tokio runtime context, like `tokio::spawn`.
 - `async send(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError>` -- Send a message from outside any process context. Uses a synthetic PID of `<node_id, 0>` as the sender.
+- `send_now(&self, dest: ProcessId, payload: rmpv::Value) -> Result<(), SendError>` -- Synchronous form of `send` for callers outside an async context (e.g. FFI). The message is enqueued immediately.
+- `send_named_now(&self, name: &str, payload: rmpv::Value) -> Result<(), SendError>` -- Synchronous send to the process currently registered under `name`, resolved at send time. Returns `SendError::NameNotRegistered` if no process is registered under the name.
 
 #### Spawn Signature
 
@@ -980,7 +981,7 @@ pub fn send_after(
 ) -> TimerRef
 ```
 
-Spawns a tokio task that sleeps for `delay` then routes the message. The returned `TimerRef` can cancel the timer before it fires.
+Queues the message on the current tokio runtime's timer service, whose single driver task routes it once `delay` has passed; no task is spawned per timer. The returned `TimerRef` can cancel the timer before it fires. Must be called from within a tokio runtime.
 
 ---
 

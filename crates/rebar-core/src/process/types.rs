@@ -1,5 +1,4 @@
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcessId {
@@ -34,39 +33,19 @@ impl fmt::Display for ProcessId {
 pub struct Message {
     from: ProcessId,
     payload: rmpv::Value,
-    timestamp: Option<u64>,
 }
 
 impl Message {
-    /// Create a new message with a timestamp (for external/user-facing messages).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the system clock is before the Unix epoch.
+    /// Create a new message.
     #[must_use]
-    pub fn new(from: ProcessId, payload: rmpv::Value) -> Self {
-        let timestamp = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .expect("timestamp overflow");
-        Self {
-            from,
-            payload,
-            timestamp: Some(timestamp),
-        }
+    pub const fn new(from: ProcessId, payload: rmpv::Value) -> Self {
+        Self { from, payload }
     }
 
-    /// Create a message without a timestamp (for internal routing, lower overhead).
+    /// Create a message for internal routing; equivalent to [`new`](Self::new).
     #[must_use]
     pub const fn new_internal(from: ProcessId, payload: rmpv::Value) -> Self {
-        Self {
-            from,
-            payload,
-            timestamp: None,
-        }
+        Self::new(from, payload)
     }
 
     #[must_use]
@@ -79,10 +58,10 @@ impl Message {
         &self.payload
     }
 
-    /// Returns the timestamp if one was set, or `None` for internal messages.
+    /// Consume the message and return its payload without cloning it.
     #[must_use]
-    pub const fn timestamp(&self) -> Option<u64> {
-        self.timestamp
+    pub fn into_payload(self) -> rmpv::Value {
+        self.payload
     }
 }
 
@@ -176,7 +155,6 @@ mod tests {
         let msg = Message::new(from, payload.clone());
         assert_eq!(msg.from(), from);
         assert_eq!(*msg.payload(), payload);
-        assert!(msg.timestamp().unwrap() > 0);
     }
 
     #[test]
@@ -214,9 +192,8 @@ mod tests {
     }
 
     #[test]
-    fn message_new_internal_has_no_timestamp() {
+    fn message_new_internal_sets_sender() {
         let msg = Message::new_internal(ProcessId::new(1, 1), rmpv::Value::Nil);
-        assert!(msg.timestamp().is_none());
         assert_eq!(msg.from(), ProcessId::new(1, 1));
     }
 

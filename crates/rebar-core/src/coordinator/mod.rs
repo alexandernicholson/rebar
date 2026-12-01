@@ -291,6 +291,37 @@ mod tests {
         assert_eq!(workers[0].in_flight, 1, "should show 1 in-flight task");
     }
 
+    #[tokio::test]
+    async fn cancelled_submit_releases_in_flight_slot() {
+        let rt = Arc::new(Runtime::new(1));
+        let coord = start_coordinator(Arc::clone(&rt), CoordinatorSpec::default()).await;
+        // Worker that accepts tasks and never replies.
+        let silent = rt
+            .spawn(|mut ctx| async move { while ctx.recv().await.is_some() {} })
+            .await;
+        coord
+            .register_worker(silent, rmpv::Value::Nil)
+            .await
+            .unwrap();
+
+        // Drop the submit while its task is in flight on the worker.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            coord.submit(rmpv::Value::from(1), Duration::from_secs(30)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "submit should still be waiting");
+
+        // Completions are processed before commands, so the released slot is
+        // visible to the next list_workers.
+        let workers = coord.list_workers().await.unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            workers[0].in_flight, 0,
+            "cancelled submit must free its slot"
+        );
+    }
+
     // ---------------------------------------------------------------
     // Dead worker removal
     // ---------------------------------------------------------------

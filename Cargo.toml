@@ -18,6 +18,11 @@ debug = true
 
 [profile.release]
 debug = 1
+# Fat LTO + one codegen unit: what the workspace ships (the rebar-ffi cdylib)
+# and benches build with. Keep unwinding: supervision relies on catching panics.
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
 
 [workspace.lints.clippy]
 all = "deny"

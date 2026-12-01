@@ -55,6 +55,7 @@ enum OrderState {
     Delivered,
 }
 
+#[derive(Default)]
 struct OrderData {
     order_id: String,
     customer: String,
@@ -132,26 +133,23 @@ impl GenStatem for OrderStatem {
             }
 
             // -- Asynchronous casts: advance the order --
+            // `data` is already `&mut`: a transition that carries data moves it
+            // out with `std::mem::take` instead of cloning it on every event.
             EventType::Cast => {
                 let cmd = event.as_str().unwrap_or("");
-                let clone_data = |d: &OrderData| OrderData {
-                    order_id: d.order_id.clone(),
-                    customer: d.customer.clone(),
-                    amount_cents: d.amount_cents,
-                };
                 match (state, cmd) {
                     (OrderState::Pending, "pay") => TransitionResult::NextState {
-                        state: OrderState::Paid, data: clone_data(data), actions: vec![],
+                        state: OrderState::Paid, data: std::mem::take(data), actions: vec![],
                     },
                     (OrderState::Paid, "ship") => TransitionResult::NextState {
-                        state: OrderState::Shipped, data: clone_data(data), actions: vec![],
+                        state: OrderState::Shipped, data: std::mem::take(data), actions: vec![],
                     },
                     // Postpone "ship" until payment -- replayed on state change.
                     (OrderState::Pending, "ship") => TransitionResult::KeepStateAndData {
                         actions: vec![Action::Postpone],
                     },
                     (OrderState::Shipped, "deliver") => TransitionResult::NextState {
-                        state: OrderState::Delivered, data: clone_data(data), actions: vec![],
+                        state: OrderState::Delivered, data: std::mem::take(data), actions: vec![],
                     },
                     _ => TransitionResult::KeepStateAndData { actions: vec![] },
                 }
@@ -162,11 +160,7 @@ impl GenStatem for OrderStatem {
                 println!("order {}: timed out in {:?}", data.order_id, state);
                 TransitionResult::Stop {
                     reason: ExitReason::Normal,
-                    data: OrderData {
-                        order_id: data.order_id.clone(),
-                        customer: data.customer.clone(),
-                        amount_cents: data.amount_cents,
-                    },
+                    data: std::mem::take(data),
                 }
             }
 
@@ -202,6 +196,8 @@ async fn order_example() {
 Actions are returned in a `Vec` as part of `TransitionResult`. Key actions: `Reply(tx, value)` sends a call reply, `StateTimeout(duration, payload)` sets a timeout cancelled on state change, `EventTimeout` is cancelled by any external event, `GenericTimeout(name, ...)` is independent, `Postpone` re-queues the event until the next state change, and `NextEvent(payload)` inserts an internal event at the front of the queue.
 
 Transition results: `NextState` changes state, `KeepState` keeps the current state with new data, `KeepStateAndData` keeps both, `Stop` terminates the machine, `StopAndReply` sends final replies then stops.
+
+The variants that carry `data` replace the machine's data with the value you return. `handle_event` already holds the data as `&mut`, so mutate it in place and return `KeepStateAndData`, or move it out with `std::mem::take(data)` (`std::mem::replace` if `Data` has no `Default`). Returning `data.clone()` copies the whole `Data` on every event.
 
 ---
 

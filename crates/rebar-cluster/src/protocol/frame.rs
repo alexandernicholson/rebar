@@ -28,6 +28,23 @@ pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 /// peer-declared lengths without a `usize`-to-`u64` cast.
 const MAX_FRAME_SIZE_U64: u64 = 64 * 1024 * 1024;
 
+/// Capacity past which a transport releases a reused frame buffer after use
+/// instead of holding it for the life of the connection, so one unusually
+/// large frame does not pin that much memory per peer.
+pub(crate) const RETAINED_BUFFER_LIMIT: usize = 256 * 1024;
+
+/// Free `buf`'s allocation if an oversized frame grew it past
+/// [`RETAINED_BUFFER_LIMIT`]; smaller buffers are kept for reuse.
+pub(crate) fn release_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > RETAINED_BUFFER_LIMIT {
+        *buf = Vec::new();
+    }
+}
+
+/// Encoded bytes at which a transport writes out a batch part-way, so small
+/// frames still coalesce into large writes while the buffer stays bounded.
+pub(crate) const BATCH_FLUSH_BYTES: usize = 64 * 1024;
+
 /// Wire protocol message types.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -101,31 +118,73 @@ impl Frame {
     /// either encoded section exceeds `u32::MAX` bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut header_buf = Vec::new();
-        rmpv::encode::write_value(&mut header_buf, &self.header)
-            .expect("msgpack header encode failed");
+        let mut out = Vec::with_capacity(self.encoded_len_hint());
+        self.encode_into(&mut out, false)
+            .expect("frame encode failed");
+        out
+    }
 
-        let mut payload_buf = Vec::new();
-        rmpv::encode::write_value(&mut payload_buf, &self.payload)
-            .expect("msgpack payload encode failed");
+    /// Append this frame's wire representation to `out`.
+    ///
+    /// The fixed header is written with placeholder lengths, the header and
+    /// payload are serialized straight into `out`, and the lengths are patched
+    /// afterwards, so encoding needs no scratch buffers and no second copy.
+    /// Reusing one `out` across frames makes encoding allocation-free once the
+    /// buffer has grown to the working size.
+    ///
+    /// With `length_prefix`, the frame is preceded by its length as a 4-byte
+    /// big-endian integer: the framing the TCP and QUIC transports put on the
+    /// wire. Otherwise the appended bytes are exactly [`Self::encode`]'s
+    /// output.
+    ///
+    /// On error, `out` is restored to its length before the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::MsgpackEncode`] if a section fails to encode, or
+    /// [`FrameError::TooLarge`] if a section, or the length-prefixed frame,
+    /// does not fit its `u32` length field.
+    pub fn encode_into(&self, out: &mut Vec<u8>, length_prefix: bool) -> Result<(), FrameError> {
+        let start = out.len();
+        let written = self.write_wire(out, length_prefix);
+        if written.is_err() {
+            out.truncate(start);
+        }
+        written
+    }
 
-        let header_len =
-            u32::try_from(header_buf.len()).expect("frame header exceeds u32::MAX bytes");
-        let payload_len =
-            u32::try_from(payload_buf.len()).expect("frame payload exceeds u32::MAX bytes");
-
-        let total = FIXED_HEADER_SIZE + header_buf.len() + payload_buf.len();
-        let mut out = Vec::with_capacity(total);
-
+    fn write_wire(&self, out: &mut Vec<u8>, length_prefix: bool) -> Result<(), FrameError> {
+        let prefix_at = out.len();
+        if length_prefix {
+            out.extend_from_slice(&[0; 4]);
+        }
+        let frame_at = out.len();
         out.push(self.version);
         out.push(self.msg_type as u8);
         out.extend_from_slice(&self.request_id.to_be_bytes());
-        out.extend_from_slice(&header_len.to_be_bytes());
-        out.extend_from_slice(&payload_len.to_be_bytes());
-        out.extend_from_slice(&header_buf);
-        out.extend_from_slice(&payload_buf);
+        // header_len and payload_len, patched once both sections are written.
+        out.extend_from_slice(&[0; 8]);
+        let header_len = write_section(out, &self.header)?;
+        let payload_len = write_section(out, &self.payload)?;
+        out[frame_at + 10..frame_at + 14].copy_from_slice(&header_len.to_be_bytes());
+        out[frame_at + 14..frame_at + 18].copy_from_slice(&payload_len.to_be_bytes());
+        if length_prefix {
+            let frame_len = wire_len(out.len() - frame_at)?;
+            out[prefix_at..frame_at].copy_from_slice(&frame_len.to_be_bytes());
+        }
+        Ok(())
+    }
 
-        out
+    /// Initial capacity for [`Self::encode`]: the fixed header, room for a
+    /// typical addressing header, and the bytes of a top-level string or
+    /// binary payload, so common frames encode with a single allocation.
+    fn encoded_len_hint(&self) -> usize {
+        let blob_len = match &self.payload {
+            rmpv::Value::String(s) => s.as_bytes().len(),
+            rmpv::Value::Binary(b) => b.len(),
+            _ => 0,
+        };
+        FIXED_HEADER_SIZE + 128 + blob_len
     }
 
     /// Decode a frame from its wire representation.
@@ -204,6 +263,21 @@ impl Frame {
             payload,
         })
     }
+}
+
+/// Serialize `value` onto the end of `out`, returning its encoded length.
+fn write_section(out: &mut Vec<u8>, value: &rmpv::Value) -> Result<u32, FrameError> {
+    let start = out.len();
+    rmpv::encode::write_value(out, value).map_err(|e| FrameError::MsgpackEncode(e.to_string()))?;
+    wire_len(out.len() - start)
+}
+
+/// Narrow an encoded length to its `u32` wire field.
+fn wire_len(len: usize) -> Result<u32, FrameError> {
+    u32::try_from(len).map_err(|_| FrameError::TooLarge {
+        declared: len as u64,
+        max: u64::from(u32::MAX),
+    })
 }
 
 #[cfg(test)]
@@ -473,5 +547,45 @@ mod tests {
         let decoded = Frame::decode(&frame.encode()).unwrap();
         assert_eq!(decoded.header.as_map().unwrap().len(), 2);
         assert_eq!(decoded.payload.as_str().unwrap(), "body");
+    }
+
+    #[test]
+    fn encode_into_appends_length_prefixed_frames() {
+        let frames = [
+            Frame {
+                version: 1,
+                msg_type: MsgType::Heartbeat,
+                request_id: 0,
+                header: rmpv::Value::Nil,
+                payload: rmpv::Value::Nil,
+            },
+            Frame {
+                version: 7,
+                msg_type: MsgType::Send,
+                request_id: u64::MAX,
+                header: rmpv::Value::Map(vec![(
+                    rmpv::Value::String("to".into()),
+                    rmpv::Value::Integer(9.into()),
+                )]),
+                payload: rmpv::Value::Binary(vec![3; 70_000]),
+            },
+        ];
+        // Bytes already in the buffer survive; each frame lands after them
+        // with its own 4-byte big-endian length prefix.
+        let mut wire = vec![0xEE];
+        for frame in &frames {
+            frame.encode_into(&mut wire, true).unwrap();
+        }
+        assert_eq!(wire[0], 0xEE);
+        let mut rest = &wire[1..];
+        for frame in &frames {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            assert_eq!(&rest[4..4 + len], frame.encode().as_slice());
+            let decoded = Frame::decode(&rest[4..4 + len]).unwrap();
+            assert_eq!(decoded.request_id, frame.request_id);
+            assert_eq!(decoded.payload, frame.payload);
+            rest = &rest[4 + len..];
+        }
+        assert_eq!(rest, b"");
     }
 }

@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::process::{ExitReason, Message, ProcessId, SendError};
 use crate::router::MessageRouter;
@@ -19,20 +21,27 @@ pub enum CallError {
 pub struct GenServerContext {
     pid: ProcessId,
     router: Option<Arc<dyn MessageRouter>>,
-    continue_tx: Option<mpsc::UnboundedSender<rmpv::Value>>,
+    /// Payloads queued by `continue_with`. Callbacks only reach the context by
+    /// reference while the engine awaits them, so the engine drains this queue
+    /// directly instead of owning a per-server channel.
+    continues: Mutex<VecDeque<rmpv::Value>>,
+    /// Set while `continues` is non-empty, so the engine skips the lock on
+    /// every message.
+    has_continue: AtomicBool,
 }
 
 impl GenServerContext {
-    /// Create a context with a router and continue channel.
-    pub(crate) fn with_continue(
-        pid: ProcessId,
-        router: Arc<dyn MessageRouter>,
-        continue_tx: mpsc::UnboundedSender<rmpv::Value>,
-    ) -> Self {
+    /// Create the context the engine hands to callbacks.
+    pub(crate) const fn with_router(pid: ProcessId, router: Arc<dyn MessageRouter>) -> Self {
+        Self::build(pid, Some(router))
+    }
+
+    const fn build(pid: ProcessId, router: Option<Arc<dyn MessageRouter>>) -> Self {
         Self {
             pid,
-            router: Some(router),
-            continue_tx: Some(continue_tx),
+            router,
+            continues: Mutex::new(VecDeque::new()),
+            has_continue: AtomicBool::new(false),
         }
     }
 
@@ -61,9 +70,34 @@ impl GenServerContext {
     /// This is the Rust equivalent of returning `{:noreply, state, {:continue, term}}`
     /// in Elixir's `GenServer`. The continue message will be passed to `handle_continue`.
     pub fn continue_with(&self, payload: rmpv::Value) {
-        if let Some(tx) = &self.continue_tx {
-            let _ = tx.send(payload);
+        self.continues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(payload);
+        // Set after the push: a stale `true` is harmless, and only
+        // `take_continue` clears the flag, under the lock.
+        self.has_continue.store(true, Ordering::Release);
+    }
+
+    /// Whether a continue is waiting to run.
+    pub(crate) fn has_continue(&self) -> bool {
+        self.has_continue.load(Ordering::Acquire)
+    }
+
+    /// Take the oldest queued continue, if any.
+    pub(crate) fn take_continue(&self) -> Option<rmpv::Value> {
+        if !self.has_continue() {
+            return None;
         }
+        let mut continues = self
+            .continues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let payload = continues.pop_front();
+        self.has_continue
+            .store(!continues.is_empty(), Ordering::Release);
+        drop(continues);
+        payload
     }
 
     /// Send a message to `dest` after `delay`. Convenience wrapper around [`crate::timer::send_after`].
@@ -106,12 +140,8 @@ impl GenServerContext {
 #[cfg(test)]
 impl GenServerContext {
     /// Create a new context (used in tests).
-    pub(crate) fn new(pid: ProcessId) -> Self {
-        Self {
-            pid,
-            router: None,
-            continue_tx: None,
-        }
+    pub(crate) const fn new(pid: ProcessId) -> Self {
+        Self::build(pid, None)
     }
 }
 
@@ -133,6 +163,9 @@ pub trait GenServer: Send + Sync + 'static {
     async fn init(&self, ctx: &GenServerContext) -> Result<Self::State, String>;
 
     /// Handle a synchronous call. Must return a reply.
+    ///
+    /// Not called for a call whose caller gave up (timed out or dropped the
+    /// call) before the server reached it.
     async fn handle_call(
         &self,
         msg: Self::Call,
@@ -189,4 +222,13 @@ pub(crate) struct CallEnvelope<S: GenServer> {
     pub msg: S::Call,
     pub from: ProcessId,
     pub reply_tx: oneshot::Sender<S::Reply>,
+}
+
+/// What clients put on a server's single request channel. Calls and casts
+/// share it, so a call never overtakes a cast sent before it.
+pub(crate) enum Envelope<S: GenServer> {
+    Call(CallEnvelope<S>),
+    Cast(S::Cast),
+    /// Wakes an idle engine to run queued sys commands.
+    Sys,
 }

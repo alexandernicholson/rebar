@@ -58,6 +58,7 @@ pub struct Frame {
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `encode` | `fn encode(&self) -> Vec<u8>` | Serialize the frame into bytes using the wire format above. |
+| `encode_into` | `fn encode_into(&self, out: &mut Vec<u8>, length_prefix: bool) -> Result<(), FrameError>` | Append the same bytes as `encode` to `out`, optionally preceded by the 4-byte big-endian length the TCP and QUIC transports put on the wire. Reusing one buffer makes encoding allocation-free. On error `out` is left unchanged. |
 | `decode` | `fn decode(bytes: &[u8]) -> Result<Self, FrameError>` | Deserialize a frame from bytes. Returns `FrameError` on invalid or truncated input. |
 
 **Example:**
@@ -197,6 +198,9 @@ Async trait for a single bidirectional connection.
 #[async_trait]
 pub trait TransportConnection: Send + Sync {
     async fn send(&mut self, frame: &Frame) -> Result<(), TransportError>;
+    async fn send_batch(&mut self, frames: &[Frame]) -> Result<(), TransportError> {
+        // default: send each frame in turn
+    }
     async fn recv(&mut self) -> Result<Frame, TransportError>;
     async fn close(&mut self) -> Result<(), TransportError>;
 }
@@ -207,6 +211,7 @@ pub trait TransportConnection: Send + Sync {
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `send` | `async fn send(&mut self, frame: &Frame) -> Result<(), TransportError>` | Send a frame over the connection. |
+| `send_batch` | `async fn send_batch(&mut self, frames: &[Frame]) -> Result<(), TransportError>` | Send frames in order, coalesced into as few writes as the transport allows. Prefer it over repeated `send` calls when several frames are queued for one peer. The default implementation calls `send` per frame; the TCP and QUIC transports write a whole batch at once. Returns the first error; earlier frames may already have been written. |
 | `recv` | `async fn recv(&mut self) -> Result<Frame, TransportError>` | Receive the next frame. Blocks until a frame arrives or the connection closes. |
 | `close` | `async fn close(&mut self) -> Result<(), TransportError>` | Shut down the connection. |
 
@@ -346,11 +351,17 @@ pub struct TcpTransportListener {
 
 A single TCP connection. Implements `TransportConnection`.
 
+- Nagle's algorithm is disabled (`TCP_NODELAY`). Each `send()` writes its length-prefixed frame at once as one write, typically one segment: low latency for request/reply traffic.
+- Streaming frame by frame therefore runs at under half the throughput of Nagle-coalesced writes. Queue frames and use `send_batch()`, which writes the whole batch at once; the connection manager's per-peer writer does this.
+- Reads go through a 64 KiB read-ahead buffer, allocated by the first `recv()` so connections that only send never pay for it.
+- `recv()` is cancel-safe: a call dropped mid-frame resumes where it stopped.
+
 **Definition:**
 
 ```rust
 pub struct TcpConnection {
-    stream: TcpStream,  // tokio::net::TcpStream
+    stream: TcpStream,  // tokio::net::TcpStream, TCP_NODELAY set
+    // plus reused write/read buffers
 }
 ```
 
@@ -390,7 +401,7 @@ Compute the SHA-256 fingerprint of a DER-encoded certificate.
 
 ### `QuicTransport`
 
-QUIC transport using stream-per-frame with length-prefixed framing. Built on quinn 0.11.
+QUIC transport carrying length-prefixed frames on unidirectional streams. Built on quinn 0.11. Connections start with one frame per stream and move to one long-lived stream per direction once the peer announces support, so nodes on older releases interoperate (see `QuicConnection`).
 
 **Definition:**
 
@@ -398,8 +409,11 @@ QUIC transport using stream-per-frame with length-prefixed framing. Built on qui
 pub struct QuicTransport {
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
+    client_endpoint: Mutex<Option<quinn::Endpoint>>,  // shared by every dial
 }
 ```
+
+Every connection the transport dials shares one client endpoint: a single UDP socket plus its driver task, bound by the first `connect`. The driver task runs on the Tokio runtime that made that first call, so only dial while that runtime is alive. Once it shuts down, later dials through this transport fail.
 
 **Methods:**
 
@@ -421,21 +435,30 @@ QUIC server endpoint. **Implements:** `TransportListener<Connection = QuicConnec
 
 A single QUIC connection. **Implements:** `TransportConnection`
 
-Each `send()` opens a new unidirectional stream, writes `[4-byte BE length][encoded frame]`, then finishes the stream. Each `recv()` accepts a unidirectional stream and reads the length-prefixed frame.
+Frames travel as `[4-byte BE length][encoded frame]` on unidirectional streams, using one of two layouts:
+
+- **One frame per stream.** Every connection starts this way: each frame gets its own stream, finished after the frame. This is the layout every release reads.
+- **One long-lived stream.** Each side announces, in a QUIC datagram sent when the connection comes up, that it can read many frames per stream. Once a sender sees its peer's announcement, all later frames share one long-lived stream, which avoids per-frame stream setup.
+
+Peers on releases without persistent streams never announce, so they keep receiving one frame per stream. Mixed-version clusters lose no frames and never receive duplicates.
+
+- `recv()` reads each inbound stream to its end before accepting the next, so frames arrive in order with either layout. It is cancel-safe.
+- `send_batch()` writes a batch in one write on the long-lived stream.
+- `close()` waits up to one second for the peer to acknowledge frames already written before closing the connection.
 
 ---
 
 ### `QuicTransportConnector`
 
-A `TransportConnector` implementation backed by QUIC. Each `connect()` creates a fresh `QuicTransport` with cloned credentials and verifies the remote certificate fingerprint.
+A `TransportConnector` implementation backed by QUIC. Every `connect()` dials from one shared client endpoint (a single UDP socket) with one TLS client configuration; both are created on first use. Each dial verifies the remote certificate fingerprint. As with `QuicTransport`, the endpoint's driver task runs on the Tokio runtime of the first dial.
 
 **Definition:**
 
 ```rust
 pub struct QuicTransportConnector {
-    cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    transport: QuicTransport,                     // holds the shared client endpoint
     expected_cert_hash: CertHash,
+    client_config: OnceLock<quinn::ClientConfig>, // built on first use
 }
 ```
 
@@ -1131,6 +1154,7 @@ Events emitted by the `ConnectionManager`.
 pub enum ConnectionEvent {
     NodeDown(u64),
     ReconnectTriggered(u64),
+    ReconnectGaveUp(u64),
 }
 ```
 
@@ -1140,6 +1164,7 @@ pub enum ConnectionEvent {
 |---------|--------|-------------|
 | `NodeDown` | `u64` (node_id) | A node's connection has been lost. |
 | `ReconnectTriggered` | `u64` (node_id) | A reconnect attempt has been triggered for the node. |
+| `ReconnectGaveUp` | `u64` (node_id) | The manager exhausted its reconnect budget for the node and reaped its bookkeeping; no further automatic reconnects will be attempted. |
 
 ---
 
@@ -1147,9 +1172,12 @@ pub enum ConnectionEvent {
 
 Errors from the `ConnectionManager`.
 
+`ConnectionError` is `#[non_exhaustive]`: match it with a wildcard arm. New error kinds can be added without a breaking release (for example `Backlogged`, added for per-peer backpressure).
+
 **Definition:**
 
 ```rust
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ConnectionError {
     #[error("transport error: {0}")]
@@ -1160,6 +1188,15 @@ pub enum ConnectionError {
 
     #[error("already connected to node: {0}")]
     AlreadyConnected(u64),
+
+    #[error("gave up reconnecting to node: {0}")]
+    GaveUp(u64),
+
+    /// The peer's bounded outbound queue is full: the peer is connected but
+    /// not draining fast enough. Backpressure is per peer, so other peers are
+    /// unaffected. The frame was not accepted.
+    #[error("outbound queue full for node: {0}")]
+    Backlogged(u64),
 }
 ```
 
@@ -1167,9 +1204,11 @@ pub enum ConnectionError {
 
 | Variant | Fields | Cause |
 |---------|--------|-------|
-| `Transport` | `TransportError` | Underlying transport error |
-| `UnknownNode` | `u64` | Operation on a node with no known address |
+| `Transport` | `TransportError` | Underlying transport error, including a connect attempt that timed out |
+| `UnknownNode` | `u64` | The node is not connected (routing), or no address is known for it (reconnect) |
 | `AlreadyConnected` | `u64` | Attempted to connect to an already-connected node |
+| `GaveUp` | `u64` | `attempt_reconnect` exhausted the policy's `max_attempts`; the node's address and attempt counter were reaped |
+| `Backlogged` | `u64` | The peer's bounded outbound queue stayed full past the short enqueue wait, so the frame was not accepted. Only that peer is affected; once a wait times out, later routes to it fail fast until its writer makes progress |
 
 ---
 
@@ -1184,6 +1223,7 @@ Exponential backoff parameters for reconnection attempts.
 pub struct ReconnectPolicy {
     pub base_delay: Duration,
     pub max_delay: Duration,
+    pub max_attempts: u32,
 }
 ```
 
@@ -1193,6 +1233,7 @@ pub struct ReconnectPolicy {
 |-------|------|---------|-------------|
 | `base_delay` | `Duration` | 1s | Initial delay before first retry. |
 | `max_delay` | `Duration` | 30s | Maximum delay cap. |
+| `max_attempts` | `u32` | 10 | Failed reconnect attempts before the manager gives up on a node and reaps its bookkeeping (address and attempt counter). Bounds the per-node maps for nodes that never come back. |
 
 **Methods:**
 
@@ -1259,18 +1300,22 @@ pub trait TransportConnector: Send + Sync {
 
 Manages connections to remote nodes in the cluster. Provides connection lifecycle management, event-driven node discovery and failure handling, and reconnection with exponential backoff.
 
+Each peer is served by its own writer task fed by a bounded queue (256 frames), so a slow, stuck, or unreachable peer cannot block traffic to any other peer. Routing never awaits a connect or a socket write; the writer drains queued frames in batches and hands them to `TransportConnection::send_batch`.
+
 **Definition:**
 
 ```rust
 pub struct ConnectionManager {
-    connections: HashMap<u64, Box<dyn TransportConnection>>,
+    peers: HashMap<u64, Peer>,
     addresses: HashMap<u64, SocketAddr>,
-    connector: Box<dyn TransportConnector>,
+    connector: Arc<dyn TransportConnector>,
     reconnect_policy: ReconnectPolicy,
     events: Vec<ConnectionEvent>,
     reconnect_attempts: HashMap<u64, u32>,
 }
 ```
+
+`Peer` is private: a peer's queue sender, its writer task handle, and the state shared with that task.
 
 **Methods:**
 
@@ -1278,18 +1323,23 @@ pub struct ConnectionManager {
 |--------|-----------|-------------|
 | `new` | `fn new(connector: Box<dyn TransportConnector>) -> Self` | Create a new manager with default reconnect policy. |
 | `with_reconnect_policy` | `fn with_reconnect_policy(connector: Box<dyn TransportConnector>, policy: ReconnectPolicy) -> Self` | Create a new manager with a custom reconnect policy. |
-| `connect` | `async fn connect(&mut self, node_id: u64, addr: SocketAddr) -> Result<(), ConnectionError>` | Establish a connection to a node. Resets reconnect attempts on success. |
-| `disconnect` | `async fn disconnect(&mut self, node_id: u64) -> Result<(), ConnectionError>` | Close and remove a connection. Clears address and reconnect state. |
-| `route` | `async fn route(&mut self, node_id: u64, frame: &Frame) -> Result<(), ConnectionError>` | Send a frame to a connected node. Returns `UnknownNode` if not connected. |
-| `is_connected` | `fn is_connected(&self, node_id: u64) -> bool` | Check whether a node has an active connection. |
-| `connection_count` | `fn connection_count(&self) -> usize` | Return the number of active connections. |
-| `on_node_discovered` | `async fn on_node_discovered(&mut self, node_id: u64, addr: SocketAddr) -> Result<(), ConnectionError>` | Called when a node is discovered (e.g., via SWIM gossip). Connects if not already connected. Idempotent. |
-| `on_connection_lost` | `async fn on_connection_lost(&mut self, node_id: u64) -> Vec<ConnectionEvent>` | Called when a connection is lost. Removes the connection, emits `NodeDown`, and triggers a `ReconnectTriggered` event if the address is known. |
-| `attempt_reconnect` | `async fn attempt_reconnect(&mut self, node_id: u64) -> Result<Duration, ConnectionError>` | Try to reconnect to a node. On success, returns `Duration::ZERO` and resets attempts. On failure, increments the attempt counter and returns the transport error. |
+| `connect` | `async fn connect(&mut self, node_id: u64, addr: SocketAddr) -> Result<(), ConnectionError>` | Establish a connection to a node and start its writer task. The connect attempt is bounded by a 10 s timeout (`Transport` error on expiry). Replaces and closes any existing connection for the node. Resets reconnect attempts on success. |
+| `disconnect` | `async fn disconnect(&mut self, node_id: u64) -> Result<(), ConnectionError>` | Close and remove a connection. The writer is asked to close behind the frames already queued, then closes the transport; if its queue is full or the 5 s close handshake expires, the writer is aborted instead. A background connect still in progress is aborted. Clears address and reconnect state. |
+| `route` | `async fn route(&mut self, node_id: u64, frame: &Frame) -> Result<(), ConnectionError>` | Enqueue a frame for the node's dedicated writer task; `Ok` means accepted, not yet written to the wire. Reserves a slot in the peer's bounded queue before copying the frame; if the queue is full it waits a short bounded time, then returns `Backlogged`. Never awaits a connect or the socket write, so a slow or stuck peer cannot block routing to other peers. Returns `UnknownNode` if not connected. |
+| `route_owned` | `async fn route_owned(&mut self, node_id: u64, frame: Frame) -> Result<(), ConnectionError>` | Same as `route`, but takes the frame by value and moves it into the peer's queue instead of copying the payload. Waits at most 10 ms for an idle writer to take the frame; never waits for the transport write. Same errors as `route`. |
+| `try_route` | `fn try_route(&self, node_id: u64, frame: Frame) -> Result<(), ConnectionError>` | Enqueue a frame without waiting at all: returns `Backlogged` immediately if the peer's queue is full, or `UnknownNode` if the node is not connected. Used for SWIM probes, where an undelivered probe already counts as a nack. |
+| `is_connected` | `fn is_connected(&self, node_id: u64) -> bool` | Check whether a node has a live connection. A background connect still in progress does not count. |
+| `connection_count` | `fn connection_count(&self) -> usize` | Return the number of live connections. |
+| `ensure_background_connect` | `fn ensure_background_connect(&mut self, node_id: u64, addr: SocketAddr)` | Start connecting to a node in the background unless a peer is already registered for it at that address; never awaits the dial. The peer's writer task dials (each attempt bounded by the 10 s connect timeout) and reconnects with the policy's backoff until closed or `max_attempts` consecutive failures; a peer that gave up stays registered until `on_connection_lost`, `disconnect`, or `reap` removes it. A changed address replaces the peer. Frames routed before the connection is live fail with `UnknownNode`. Panics if called outside a Tokio runtime (it spawns the writer task). |
+| `on_node_discovered` | `async fn on_node_discovered(&mut self, node_id: u64, addr: SocketAddr) -> Result<(), ConnectionError>` | Called when a node is discovered (e.g., via SWIM gossip). Connects if not already connected, awaiting the bounded connect. Idempotent. |
+| `on_connection_lost` | `fn on_connection_lost(&mut self, node_id: u64) -> Vec<ConnectionEvent>` | Called when a connection is lost. Removes the connection without waiting (its writer is aborted, so one stuck in a socket write cannot block the caller), emits `NodeDown`, and, if the address is known, emits `ReconnectTriggered` and resets the attempt counter to 0. |
+| `attempt_reconnect` | `async fn attempt_reconnect(&mut self, node_id: u64) -> Result<Duration, ConnectionError>` | Try to reconnect to a node (bounded by the 10 s connect timeout). On success, replaces and closes any existing connection, returns `Duration::ZERO`, and resets attempts. On failure, increments the attempt counter and returns `Transport`; once `max_attempts` is reached it reaps the node's address and counter and returns `GaveUp`. Returns `UnknownNode` if no address is known. The manager does not sleep: wait `next_backoff` before retrying. |
+| `next_backoff` | `fn next_backoff(&self, node_id: u64) -> Duration` | Backoff delay to wait before the next reconnect attempt for the node, based on its current attempt count and the policy. |
+| `reap` | `fn reap(&mut self, stale: &[u64]) -> Vec<u64>` | Reap bookkeeping (address and attempt counter, plus any pending background connect) for nodes whose reconnect budget is exhausted, and for nodes in `stale` that have no live connection. Returns the reaped node ids. |
 | `reconnect_attempt_count` | `fn reconnect_attempt_count(&self, node_id: u64) -> u32` | Get the current reconnect attempt count for a node. |
 | `drain_events` | `fn drain_events(&mut self) -> Vec<ConnectionEvent>` | Drain all pending events from the internal buffer. |
 | `reconnect_policy` | `fn reconnect_policy(&self) -> &ReconnectPolicy` | Get a reference to the reconnect policy. |
-| `drain_connections` | `async fn drain_connections(&mut self) -> usize` | Close all connections and return the count of connections closed. Used during graceful node drain (phase 3). |
+| `drain_connections` | `async fn drain_connections(&mut self) -> usize` | Close all connections and return the number of live connections closed. Each writer is asked to close behind its queued frames; the close handshakes share one 5 s deadline, and a writer whose queue is full or that misses the deadline is aborted. Background connects still in progress are aborted. Used during graceful node drain (phase 3). |
 
 **Example:**
 
@@ -1301,6 +1351,7 @@ use rebar_cluster::protocol::{Frame, MsgType};
 let policy = ReconnectPolicy {
     base_delay: Duration::from_millis(500),
     max_delay: Duration::from_secs(15),
+    max_attempts: 10,
 };
 let mut mgr = ConnectionManager::with_reconnect_policy(
     Box::new(my_connector),
@@ -1322,7 +1373,7 @@ let frame = Frame {
 mgr.route(1, &frame).await?;
 
 // Handle connection loss
-let events = mgr.on_connection_lost(1).await;
+let events = mgr.on_connection_lost(1);
 assert!(events.contains(&ConnectionEvent::NodeDown(1)));
 assert!(events.contains(&ConnectionEvent::ReconnectTriggered(1)));
 

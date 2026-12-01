@@ -5,9 +5,10 @@ package rebar
 
 // Go cannot pass Go function pointers directly to C.
 // C trampoline that calls back into Go.
-extern void goRebarProcessCallback(rebar_pid_t pid);
-static inline int32_t rebar_spawn_go(rebar_runtime_t *rt, rebar_pid_t *pid_out) {
-    return rebar_spawn(rt, goRebarProcessCallback, pid_out);
+extern void goRebarProcessCallback(rebar_pid_t pid, uint64_t actor_id);
+static inline int32_t rebar_spawn_go(rebar_runtime_t *rt, uint64_t actor_id,
+                                     rebar_pid_t *pid_out) {
+    return rebar_spawn_with_data(rt, goRebarProcessCallback, actor_id, pid_out);
 }
 */
 import "C"
@@ -33,14 +34,21 @@ func (r *Runtime) Close() {
 	if r.ptr != nil {
 		C.rebar_runtime_free(r.ptr)
 		r.ptr = nil
+		// No callback runs once the runtime is freed: drop the actors whose
+		// process never started.
+		forgetActors(r)
 	}
 }
 
 // Send sends a message to a process by PID.
 func (r *Runtime) Send(dest Pid, data []byte) error {
-	msg := createCMsg(data)
-	defer C.rebar_msg_free(msg)
-	rc := C.rebar_send(r.ptr, pidToC(dest), msg)
+	rc := C.rebar_send_bytes(
+		r.ptr,
+		C.uint64_t(dest.NodeID),
+		C.uint64_t(dest.LocalID),
+		bytesPtr(data),
+		C.size_t(len(data)),
+	)
 	return checkError(rc)
 }
 
@@ -75,13 +83,12 @@ func (r *Runtime) Whereis(name string) (Pid, error) {
 // SendNamed sends a message to a process by its registered name.
 func (r *Runtime) SendNamed(name string, data []byte) error {
 	nameBytes := []byte(name)
-	msg := createCMsg(data)
-	defer C.rebar_msg_free(msg)
-	rc := C.rebar_send_named(
+	rc := C.rebar_send_named_bytes(
 		r.ptr,
 		(*C.uint8_t)(unsafe.Pointer(&nameBytes[0])),
 		C.size_t(len(nameBytes)),
-		msg,
+		bytesPtr(data),
+		C.size_t(len(data)),
 	)
 	return checkError(rc)
 }
@@ -89,15 +96,15 @@ func (r *Runtime) SendNamed(name string, data []byte) error {
 // SpawnActor spawns a new process backed by the given Actor.
 // The actor's HandleMessage is called with a nil message on startup
 // (as a lifecycle hook), and the process PID is returned.
+// It is safe to call concurrently.
 func (r *Runtime) SpawnActor(actor Actor) (Pid, error) {
 	id := registerActor(actor, r)
-
-	actorMu.Lock()
-	activeActorID = id
-	actorMu.Unlock()
-
 	var pidOut C.rebar_pid_t
-	rc := C.rebar_spawn_go(r.ptr, &pidOut)
+	rc := C.rebar_spawn_go(r.ptr, C.uint64_t(id), &pidOut)
+	if rc != errOK {
+		// The callback never runs when spawning fails.
+		takeActor(id)
+	}
 	if err := checkError(rc); err != nil {
 		return Pid{}, err
 	}

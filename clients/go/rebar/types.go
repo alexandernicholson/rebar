@@ -34,10 +34,11 @@ func (m *Msg) Data() []byte {
 	return m.data
 }
 
-// createCMsg creates a C-side message. Caller must free with rebar_msg_free.
-func createCMsg(data []byte) *C.rebar_msg_t {
+// bytesPtr returns a C view of data's backing array for the duration of a
+// call, or nil for an empty slice. The C side copies what it needs.
+func bytesPtr(data []byte) *C.uint8_t {
 	if len(data) == 0 {
-		return C.rebar_msg_create(nil, 0)
+		return nil
 	}
-	return C.rebar_msg_create((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)))
+	return (*C.uint8_t)(unsafe.Pointer(&data[0]))
 }

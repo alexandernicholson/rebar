@@ -1,17 +1,16 @@
-use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::process::ProcessId;
 use crate::process::table::ProcessTable;
 use crate::router::MessageRouter;
 
-use super::TimerRef;
+use super::{TimerRef, service};
 
 /// Hard ceiling for any timer duration. `tokio::time::sleep`/`interval`
 /// panic on durations beyond ~2^63 ns; clamp well below that so a bogus
 /// caller value can never crash the timer task.
-const MAX_TIMER: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 30); // ~30 years
+const MAX_TIMER: Duration = Duration::from_hours(24 * 365 * 30); // ~30 years
 
 /// Clamp a delay/interval into a safe, non-panicking range.
 ///
@@ -33,8 +32,16 @@ fn clamp_duration(d: Duration) -> Duration {
 /// Equivalent to Erlang's `:timer.send_after/3`.
 /// Returns a [`TimerRef`] that can be used to cancel the timer.
 ///
+/// The pending timer is an entry in the current runtime's timer service, not
+/// a task of its own, so creating and cancelling one is cheap. The service
+/// routes due messages from a single driver task per runtime.
+///
 /// A zero delay is treated as "essentially immediate" and an
-/// absurdly large delay is capped; neither panics the timer task.
+/// absurdly large delay is capped; neither panics.
+///
+/// # Panics
+///
+/// Panics when called outside a tokio runtime.
 #[must_use]
 pub fn send_after(
     router: Arc<dyn MessageRouter>,
@@ -43,12 +50,13 @@ pub fn send_after(
     payload: rmpv::Value,
     delay: Duration,
 ) -> TimerRef {
-    let delay = clamp_duration(delay);
-    let handle = tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let _ = router.route(from, dest, payload);
-    });
-    TimerRef::new(handle.abort_handle())
+    TimerRef::scheduled(service::send_after(
+        router,
+        from,
+        dest,
+        payload,
+        clamp_duration(delay),
+    ))
 }
 
 /// Send a message to `dest` repeatedly at `interval`.
@@ -77,26 +85,18 @@ pub fn send_interval(
     interval: Duration,
 ) -> TimerRef {
     let interval = clamp_duration(interval);
-    let handle = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.tick().await; // skip the immediate first tick
-        loop {
-            tick.tick().await;
-            if router.route(from, dest, payload.clone()).is_err() {
-                break;
-            }
-        }
-    });
+    let handle = tokio::spawn(route_every(router, from, dest, payload, interval));
     TimerRef::new(handle.abort_handle())
 }
 
 /// Like [`send_interval`], but the timer's lifetime is tied to the owner.
 ///
-/// When the owner (`from`) dies, the table's exit hook aborts the interval,
-/// even if the destination is a still-live third party. This closes the
-/// "third-party interval survives owner death" leak by registering an
-/// [`AbortHandle`](tokio::task::AbortHandle) cancelled from the owner's death
-/// cleanup.
+/// When the owner (`from`) dies, the process table aborts the interval, even
+/// if the destination is a still-live third party. This closes the
+/// "third-party interval survives owner death" leak. The registration with
+/// the owner is dropped as soon as the timer ends for any reason (cancelled,
+/// destination gone, or owner death), so cancelled timers leave nothing
+/// behind and process exits never pay for other processes' timers.
 ///
 /// A zero interval is clamped to a minimal non-zero period and an absurdly
 /// large interval is capped.
@@ -110,27 +110,58 @@ pub fn send_interval_owned(
     interval: Duration,
 ) -> TimerRef {
     let interval = clamp_duration(interval);
+    // Reserve the owner registration before spawning, so the task's release
+    // can never run ahead of it.
+    let registration = OwnedRegistration {
+        table: Arc::downgrade(table),
+        owner: from,
+        id: table.reserve_owned_task(from),
+    };
+    let id = registration.id;
     let handle = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.tick().await; // skip the immediate first tick
-        loop {
-            tick.tick().await;
-            if router.route(from, dest, payload.clone()).is_err() {
-                break;
-            }
-        }
+        let _registration = registration;
+        route_every(router, from, dest, payload, interval).await;
     });
-    let abort = handle.abort_handle();
-    // Abort when the owner dies. `cleanup_process` runs every exit hook, so a
-    // dead owner cancels its interval rather than leaking a task that keeps
-    // firing stale messages at the third party forever.
-    let owner = from;
-    table.add_exit_hook(move |pid| {
-        if pid == owner {
-            abort.abort();
-        }
-    });
+    table.bind_owned_task(from, id, handle.abort_handle());
     TimerRef::new(handle.abort_handle())
+}
+
+/// Route `payload` from `from` to `dest` every `interval`, starting one
+/// interval from now, until a send fails (the destination is gone).
+async fn route_every(
+    router: Arc<dyn MessageRouter>,
+    from: ProcessId,
+    dest: ProcessId,
+    payload: rmpv::Value,
+    interval: Duration,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.tick().await; // skip the immediate first tick
+    loop {
+        tick.tick().await;
+        if router.route(from, dest, payload.clone()).is_err() {
+            break;
+        }
+    }
+}
+
+/// An owned timer's registration with its owner in the process table.
+///
+/// Lives inside the timer task, so it is dropped exactly when the task ends:
+/// after its last tick, on cancellation, on the owner's exit, or with the
+/// runtime. Dropping it releases the registration.
+struct OwnedRegistration {
+    table: Weak<ProcessTable>,
+    owner: ProcessId,
+    id: u64,
+}
+
+impl Drop for OwnedRegistration {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            table.release_owned_task(self.owner, self.id);
+        }
+    }
 }
 
 /// Execute a function after `delay`.
@@ -454,8 +485,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Owner dies — the exit hook must abort the interval even though the
-        // destination is still alive.
+        // Owner dies — the process table must abort the interval even though
+        // the destination is still alive.
         table.cleanup_process(owner_pid);
 
         // Allow the abort to propagate, then drain.
@@ -474,13 +505,7 @@ mod tests {
         let (router, from, dest, mut rx, _table) = setup_router_and_receiver();
 
         // Zero delay: clamped, still delivers without panicking.
-        let _t = send_after(
-            router.clone(),
-            from,
-            dest,
-            rmpv::Value::Nil,
-            Duration::ZERO,
-        );
+        let _t = send_after(router.clone(), from, dest, rmpv::Value::Nil, Duration::ZERO);
         tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
@@ -562,5 +587,56 @@ mod tests {
         // Second should not arrive
         let result = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
         assert!(result.is_err());
+    }
+
+    // --- owned-interval registrations ---
+
+    async fn wait_finished(timers: &[TimerRef]) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !timers.iter().all(TimerRef::is_finished) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("timers should finish");
+    }
+
+    #[tokio::test]
+    async fn cancelled_owned_intervals_release_their_registrations() {
+        let (router, owner, dest, _rx, table) = setup_router_and_receiver();
+        let timers: Vec<TimerRef> = (0..100)
+            .map(|_| {
+                send_interval_owned(
+                    &table,
+                    Arc::clone(&router),
+                    owner,
+                    dest,
+                    rmpv::Value::Nil,
+                    Duration::from_secs(3600),
+                )
+            })
+            .collect();
+        assert_eq!(table.owned_task_count(), 100);
+        for timer in &timers {
+            timer.cancel();
+        }
+        wait_finished(&timers).await;
+        assert_eq!(table.owned_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn owned_interval_releases_registration_when_destination_dies() {
+        let table = Arc::new(ProcessTable::new(1));
+        let router: Arc<dyn MessageRouter> = Arc::new(LocalRouter::new(Arc::clone(&table)));
+        let timer = send_interval_owned(
+            &table,
+            router,
+            ProcessId::new(1, 0),
+            ProcessId::new(1, 999),
+            rmpv::Value::Nil,
+            Duration::from_millis(1),
+        );
+        wait_finished(std::slice::from_ref(&timer)).await;
+        assert_eq!(table.owned_task_count(), 0);
     }
 }

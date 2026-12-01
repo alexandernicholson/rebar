@@ -44,8 +44,12 @@ func (c *Context) SendNamed(name string, data []byte) error {
 	return c.runtime.SendNamed(name, data)
 }
 
-// --- Actor registration for C callback trampoline ---
+// --- Actor registration for the C callback trampoline ---
 
+// actorMap holds actors whose process has been spawned but has not started
+// yet, keyed by the id handed to rebar_spawn_with_data. An entry is removed
+// when its process starts, when the spawn fails, or when its runtime is
+// closed, so the map never outgrows the actors still waiting to start.
 var (
 	actorMu      sync.Mutex
 	actorMap     = make(map[uint64]actorEntry)
@@ -66,15 +70,29 @@ func registerActor(a Actor, r *Runtime) uint64 {
 	return id
 }
 
-// The active actor ID is set before spawning so the C callback can find it.
-// This is safe because rebar_spawn blocks until the callback is invoked.
-var activeActorID uint64
+// takeActor removes and returns the actor registered under id.
+func takeActor(id uint64) (actorEntry, bool) {
+	actorMu.Lock()
+	defer actorMu.Unlock()
+	entry, ok := actorMap[id]
+	delete(actorMap, id)
+	return entry, ok
+}
+
+// forgetActors drops every not-yet-started actor of r.
+func forgetActors(r *Runtime) {
+	actorMu.Lock()
+	defer actorMu.Unlock()
+	for id, entry := range actorMap {
+		if entry.runtime == r {
+			delete(actorMap, id)
+		}
+	}
+}
 
 //export goRebarProcessCallback
-func goRebarProcessCallback(pid C.rebar_pid_t) {
-	actorMu.Lock()
-	entry, ok := actorMap[activeActorID]
-	actorMu.Unlock()
+func goRebarProcessCallback(pid C.rebar_pid_t, actorID C.uint64_t) {
+	entry, ok := takeActor(uint64(actorID))
 	if !ok {
 		return
 	}

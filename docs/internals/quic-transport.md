@@ -42,38 +42,42 @@ Instead of a CA trust chain, Rebar uses fingerprint-based verification. The `Fin
 ```rust
 struct FingerprintVerifier {
     expected_cert_hash: CertHash,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 ```
 
-The `verify_server_cert` method computes the SHA-256 fingerprint of the presented certificate and compares it to the expected hash. If they match, the connection is accepted. If not, a `rustls::Error::General("certificate fingerprint mismatch")` is returned.
+The `verify_server_cert` method computes the SHA-256 fingerprint of the presented certificate and compares it to the expected hash. If they match, the certificate is accepted. If not, a `rustls::Error::General("certificate fingerprint mismatch")` is returned.
 
-TLS 1.2 and 1.3 signature verification methods unconditionally return success — the fingerprint check is the sole trust anchor.
+The fingerprint covers only the public certificate, which is sent in the clear, so pinning it alone would not prove the peer's identity. The TLS 1.2 and 1.3 handshake-signature checks are therefore delegated to the rustls crypto provider. They verify the signature against the certificate's public key, proving the peer holds the matching private key.
 
-## Stream-per-Frame Model
+## Frame Streams
 
-Each frame is sent on its own QUIC unidirectional stream:
+Frames travel on unidirectional QUIC streams as a 4-byte big-endian length followed by the encoded frame. Two layouts exist:
+
+- **One frame per stream.** The sender opens a stream, writes one frame, and finishes the stream. Every release reads this layout.
+- **One long-lived stream.** The sender opens one stream and writes every later frame to it, avoiding per-frame stream setup and its flow-control bookkeeping.
+
+A receiver on an older release reads only the first frame of each stream it accepts. A sender therefore uses the long-lived stream only after its peer has said it can read it:
 
 ```mermaid
 sequenceDiagram
-    participant Sender
-    participant QUIC as QUIC Connection
-    participant Stream as Uni Stream
-    participant Receiver
+    participant A as Sender
+    participant B as Receiver
 
-    Sender->>QUIC: send(frame)
-    QUIC->>Stream: open_uni()
-    Stream->>Stream: write 4-byte BE length + encoded frame
-    Stream->>Stream: finish()
-
-    Receiver->>QUIC: recv()
-    QUIC->>Stream: accept_uni()
-    Stream->>Receiver: read 4-byte BE length + encoded frame
+    Note over A,B: connection established
+    B-->>A: datagram "rebar: persistent frame streams"
+    A->>B: frame 1 on stream S1, S1 finished
+    Note over A: send() sees B's announcement
+    A->>B: frames 2, 3, ... on long-lived stream S2
+    Note over B: reads S1 to its end, then S2 in order
 ```
 
-**Why stream-per-frame?**
-- No head-of-line blocking: a slow frame doesn't delay others
-- Natural backpressure: QUIC flow control applies per-stream
-- Simplified framing: each stream carries exactly one message
+- Each `QuicConnection` sends the announcement datagram when it is created, dialed or accepted.
+- A sender starts with one frame per stream. Before each write it checks, without waiting, whether the peer's announcement has arrived. It then switches to the long-lived stream and stays on it.
+- Older releases never send the announcement, so they keep receiving one frame per stream: no frame is lost and none is sent twice.
+- Datagrams are unreliable. If the announcement is lost, the connection simply stays on one frame per stream. A receiver re-announces when a peer's stream ends after a single frame, up to 8 times per connection.
+- The receiver reads each stream to its end before accepting the next. Stream IDs are accepted in order, so frames sent before the switch arrive before those sent after it.
+- ALPN cannot carry this capability. rustls treats ALPN strictly for QUIC: a handshake fails when one side offers or requires ALPN and the other does not, which would break connections between old and new nodes.
 
 ### Wire Format
 
@@ -83,23 +87,26 @@ sequenceDiagram
 +------------------+------------------+
 ```
 
-The `frame` bytes are produced by `Frame::encode()` and consumed by `Frame::decode()`.
+The `frame` bytes are produced by `Frame::encode_into()` (identical to `Frame::encode()`) and consumed by `Frame::decode()`.
 
 ## Transport Types
 
 ### QuicTransport
 
-The main transport struct. Holds the certificate and private key.
+The main transport struct. Holds the certificate, the private key, and the client endpoint shared by every connection it dials.
 
 ```rust
 pub struct QuicTransport {
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
+    client_endpoint: Mutex<Option<quinn::Endpoint>>,
 }
 ```
 
 - `listen(addr)` — creates a quinn `Endpoint` with server config, returns `QuicListener`
-- `connect(addr, expected_cert_hash)` — creates a client endpoint with `FingerprintVerifier`, returns `QuicConnection`
+- `connect(addr, expected_cert_hash)` — dials from the shared client endpoint with a `FingerprintVerifier`, returns `QuicConnection`
+
+The client endpoint (one UDP socket and its driver task) is bound by the first `connect`. Its driver task runs on the Tokio runtime current at that call, so the transport must only dial while that runtime is alive.
 
 ### QuicListener
 
@@ -112,9 +119,10 @@ Wraps a quinn `Endpoint` for accepting incoming connections.
 
 Wraps a quinn `Connection`. Implements `TransportConnection`.
 
-- `send(frame)` — opens unidirectional stream, writes length-prefixed frame, finishes stream
-- `recv()` — accepts unidirectional stream, reads length-prefixed frame
-- `close()` — sends QUIC close with code 0 and reason `b"done"`
+- `send(frame)` — writes the length-prefixed frame: on its own finished stream until the peer announces persistent streams, then on the long-lived stream
+- `send_batch(frames)` — the same, writing the whole batch at once on the long-lived stream
+- `recv()` — reads the next length-prefixed frame, continuing on the peer's next stream when one ends cleanly between frames; cancel-safe
+- `close()` — finishes the long-lived stream, waits up to one second for the peer to acknowledge what was written, then sends QUIC close with code 0 and reason `b"done"`
 
 ## QuicTransportConnector
 
@@ -122,13 +130,13 @@ Integrates QUIC with the `ConnectionManager`:
 
 ```rust
 pub struct QuicTransportConnector {
-    cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    transport: QuicTransport,
     expected_cert_hash: CertHash,
+    client_config: OnceLock<quinn::ClientConfig>,
 }
 ```
 
-Each `connect()` call creates a fresh `QuicTransport` with cloned credentials. This ensures clean endpoint state per connection.
+Every `connect()` dials from the same client endpoint (one UDP socket for all peers) with the same TLS client configuration, built on first use. As with `QuicTransport`, the endpoint is bound to the runtime of the first dial.
 
 **Implements:** `TransportConnector` — used by `ConnectionManager::connect()` and `on_node_discovered()`.
 

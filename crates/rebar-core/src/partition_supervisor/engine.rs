@@ -30,6 +30,9 @@ pub struct PartitionSupervisorHandle {
     partitions: usize,
     runtime: Arc<Runtime>,
     supervisor: SupervisorHandle,
+    /// Registered name of each partition, indexed by partition. Built once at
+    /// start (and shared by clones) so routing never formats a name per call.
+    names: Arc<[String]>,
 }
 
 impl PartitionSupervisorHandle {
@@ -45,10 +48,10 @@ impl PartitionSupervisorHandle {
         self.partitions
     }
 
-    /// The registered name of the partition at `index`.
+    /// The registered name of the partition at `index` (`index < partitions`).
     #[must_use]
-    fn partition_name(index: usize) -> String {
-        format!("partition_{index}")
+    fn partition_name(&self, index: usize) -> &str {
+        &self.names[index]
     }
 
     /// Map an integer key to a partition index using `u64` math so the result
@@ -74,8 +77,8 @@ impl PartitionSupervisorHandle {
     /// incarnations (no name currently registered).
     #[must_use]
     pub fn which_partition(&self, key: u64) -> Option<ProcessId> {
-        let index = self.index_for_key(key);
-        self.runtime.whereis(&Self::partition_name(index))
+        self.runtime
+            .whereis(self.partition_name(self.index_for_key(key)))
     }
 
     /// Route a hashable key to a partition and return that partition's CURRENT
@@ -88,7 +91,7 @@ impl PartitionSupervisorHandle {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let index = self.index_for_key(hasher.finish());
-        self.runtime.whereis(&Self::partition_name(index))
+        self.runtime.whereis(self.partition_name(index))
     }
 
     /// Return the CURRENT `ProcessId` of a specific partition by its zero-based
@@ -98,10 +101,9 @@ impl PartitionSupervisorHandle {
     /// incarnations.
     #[must_use]
     pub fn partition_pid(&self, index: usize) -> Option<ProcessId> {
-        if index >= self.partitions {
-            return None;
-        }
-        self.runtime.whereis(&Self::partition_name(index))
+        self.names
+            .get(index)
+            .and_then(|name| self.runtime.whereis(name))
     }
 
     /// Send a message to the partition responsible for `key`, resolving the
@@ -118,7 +120,7 @@ impl PartitionSupervisorHandle {
     ) -> Result<(), crate::process::SendError> {
         let index = self.index_for_key(key);
         self.runtime
-            .send_named(&Self::partition_name(index), payload)
+            .send_named(self.partition_name(index), payload)
             .await
     }
 
@@ -162,14 +164,18 @@ pub async fn start_partition_supervisor(
     let sup_handle = start_supervisor(Arc::clone(&runtime), sup_spec, Vec::new()).await;
     let pid = sup_handle.pid();
 
-    // Build one `ChildEntry` per partition, each capturing its index and
-    // registered under a stable name ("partition_{i}") so routing resolves to
-    // the CURRENT incarnation's PID after any crash + restart.
+    // One stable registered name per partition ("partition_{i}"), so routing
+    // resolves to the CURRENT incarnation's PID after any crash + restart.
+    let names: Arc<[String]> = (0..partition_count)
+        .map(|i| format!("partition_{i}"))
+        .collect();
+
+    // Build one `ChildEntry` per partition, each capturing its index.
     let mut entries = Vec::with_capacity(partition_count);
-    for i in 0..partition_count {
+    for (i, name) in names.iter().enumerate() {
         let factory = Arc::clone(&factory);
         entries.push(ChildEntry::new(
-            ChildSpec::new(format!("partition_{i}")).registered(),
+            ChildSpec::new(name.clone()).registered(),
             move || {
                 let factory = Arc::clone(&factory);
                 async move { factory(i).await }
@@ -190,6 +196,7 @@ pub async fn start_partition_supervisor(
         partitions: partition_count,
         runtime,
         supervisor: sup_handle,
+        names,
     }
 }
 

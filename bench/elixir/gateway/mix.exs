@@ -11,6 +11,6 @@ defmodule Gateway.MixProject do
   end
 
   defp deps do
-    [{:plug_cowboy, "~> 2.7"}, {:jason, "~> 1.4"}, {:req, "~> 0.5"}]
+    [{:plug_cowboy, "~> 2.9"}, {:jason, "~> 1.4"}, {:req, "~> 0.7"}]
   end
 end

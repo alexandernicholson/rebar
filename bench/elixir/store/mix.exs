@@ -11,6 +11,6 @@ defmodule Store.MixProject do
   end
 
   defp deps do
-    [{:plug_cowboy, "~> 2.7"}, {:jason, "~> 1.4"}]
+    [{:plug_cowboy, "~> 2.9"}, {:jason, "~> 1.4"}]
   end
 end

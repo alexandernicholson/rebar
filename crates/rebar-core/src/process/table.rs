@@ -280,9 +280,14 @@ impl ProcessTable {
     ///
     /// When `target` exits, a [`DownMessage`] is delivered to `watcher`'s
     /// mailbox (sender = the dead PID). If `target` is already dead, the
-    /// `DownMessage` (reason `"noproc"`) is delivered immediately.
+    /// `DownMessage` (reason `"noproc"`) is delivered immediately. If
+    /// `watcher` is not alive, nothing is registered and the returned ref is
+    /// inert: no `DownMessage` could ever be delivered to it.
     pub fn monitor(&self, watcher: ProcessId, target: ProcessId) -> MonitorRef {
         let mref = MonitorRef::new();
+        if !self.processes.contains_key(&watcher) {
+            return mref;
+        }
         if !self.processes.contains_key(&target) {
             self.send_down(mref, watcher, target, "noproc");
             return mref;
@@ -296,21 +301,35 @@ impl ProcessTable {
             .entry(watcher)
             .or_default()
             .push(mref);
-        // The target may have exited between the liveness check and the
+        // Either side may have exited between its liveness check and the
         // bookkeeping above, in which case its cleanup may have already
-        // missed this monitor. Re-check and fire manually if so.
-        if !self.processes.contains_key(&target) && self.monitor_index.remove(&mref).is_some() {
-            if let Some(mut entries) = self.monitors_by_target.get_mut(&target) {
-                entries.retain(|(r, _)| *r != mref);
-            }
-            self.monitors_by_target.remove_if(&target, |_, v| v.is_empty());
-            if let Some(mut refs) = self.monitors_by_watcher.get_mut(&watcher) {
-                refs.retain(|r| *r != mref);
-            }
-            self.monitors_by_watcher.remove_if(&watcher, |_, v| v.is_empty());
+        // missed this monitor. Re-check both and undo the bookkeeping if so;
+        // the `monitor_index` removal arbitrates against a concurrent cleanup
+        // or demonitor. A dead watcher gets no DOWN: it has no mailbox.
+        if !self.processes.contains_key(&watcher) && self.monitor_index.remove(&mref).is_some() {
+            self.unlink_monitor(mref, watcher, target);
+        } else if !self.processes.contains_key(&target)
+            && self.monitor_index.remove(&mref).is_some()
+        {
+            self.unlink_monitor(mref, watcher, target);
             self.send_down(mref, watcher, target, "noproc");
         }
         mref
+    }
+
+    /// Drop `mref` from the per-target and per-watcher indexes, removing rows
+    /// left empty. The caller has already taken `mref` out of `monitor_index`.
+    fn unlink_monitor(&self, mref: MonitorRef, watcher: ProcessId, target: ProcessId) {
+        if let Some(mut entries) = self.monitors_by_target.get_mut(&target) {
+            entries.retain(|(r, _)| *r != mref);
+        }
+        self.monitors_by_target
+            .remove_if(&target, |_, v| v.is_empty());
+        if let Some(mut refs) = self.monitors_by_watcher.get_mut(&watcher) {
+            refs.retain(|r| *r != mref);
+        }
+        self.monitors_by_watcher
+            .remove_if(&watcher, |_, v| v.is_empty());
     }
 
     /// Remove a monitor previously created with [`monitor`](Self::monitor).
@@ -462,6 +481,21 @@ mod tests {
         table.cleanup_process(target);
         // Contract: no DOWN after a successful demonitor.
         assert!(wrx.try_recv().is_none());
+    }
+
+    #[test]
+    fn monitor_from_dead_watcher_leaves_no_entries() {
+        let table = ProcessTable::new(1);
+        let (watcher, _wrx) = live_process(&table);
+        let (target, _trx) = live_process(&table);
+        // The watcher has exited and its cleanup already ran.
+        table.cleanup_process(watcher);
+        let mref = table.monitor(watcher, target);
+        // No DOWN can ever reach a dead watcher, and its cleanup will not run
+        // again: anything registered now would leak until the target exits.
+        assert!(!table.monitor_index.contains_key(&mref));
+        assert!(!table.monitors_by_target.contains_key(&target));
+        assert!(!table.monitors_by_watcher.contains_key(&watcher));
     }
 
     #[test]

@@ -352,25 +352,7 @@ impl SwimService {
         let mut out = Vec::new();
 
         // Apply piggybacked gossip first; collect any self-refutation to spread.
-        {
-            let mut members = self.lock_members();
-            // Hearing directly from `from` is evidence it is alive.
-            if from != self.self_id {
-                if members.get(from).is_none() {
-                    members.add(Member::new(from, from_addr));
-                }
-                // Tight scope: release the detector lock before the gossip loop.
-                self.detector
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_ack(&mut members, from);
-            }
-            for update in &gossip {
-                if let Some(refutation) = members.apply_update(update) {
-                    self.enqueue_gossip(refutation);
-                }
-            }
-        }
+        self.absorb_gossip(from, from_addr, &gossip);
 
         match kind {
             SwimKind::Ping => {
@@ -450,6 +432,46 @@ impl SwimService {
         }
 
         out
+    }
+
+    /// Record `from` as alive and merge its piggybacked gossip, spreading any
+    /// self-refutation.
+    ///
+    /// An accepted update that advanced a member's incarnation, or moved it to
+    /// Alive/Dead, supersedes local suspicion of it: drop its suspect timer and
+    /// failed-probe count before they can declare the member Dead at its fresh
+    /// incarnation.
+    fn absorb_gossip(&self, from: u64, from_addr: SocketAddr, gossip: &[GossipUpdate]) {
+        let mut members = self.lock_members();
+        // Hearing directly from `from` is evidence it is alive.
+        if from != self.self_id {
+            if members.get(from).is_none() {
+                members.add(Member::new(from, from_addr));
+            }
+            // Tight scope: release the detector lock before the gossip loop.
+            self.detector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_ack(&mut members, from);
+        }
+        for update in gossip {
+            let node_id = update.node_id();
+            let before = members.get(node_id).map(|m| (m.state, m.incarnation));
+            if let Some(refutation) = members.apply_update(update) {
+                self.enqueue_gossip(refutation);
+            }
+            if let Some(after) = members.get(node_id)
+                && before.is_none_or(|(state, incarnation)| {
+                    after.incarnation > incarnation
+                        || (after.state != state && after.state != NodeState::Suspect)
+                })
+            {
+                self.detector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear_suspicion(node_id);
+            }
+        }
     }
 
     /// Clear local suspicion of a node we have positive liveness evidence for.

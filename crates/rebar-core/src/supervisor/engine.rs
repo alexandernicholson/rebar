@@ -78,6 +78,22 @@ struct ChildState {
     done_rx: Option<oneshot::Receiver<()>>,
 }
 
+impl ChildState {
+    /// Whether the current incarnation's task is still running.
+    ///
+    /// `pid` stays `Some` until the child's queued `ChildExited` is handled,
+    /// but the task fires `done_rx` before it sends that exit, so a child
+    /// whose task already finished is not running even while its exit is
+    /// still unhandled.
+    fn is_running(&self) -> bool {
+        self.pid.is_some()
+            && self
+                .done_rx
+                .as_ref()
+                .is_some_and(oneshot::Receiver::is_empty)
+    }
+}
+
 /// Messages the supervisor loop processes.
 enum SupervisorMsg {
     /// A child exited.
@@ -333,16 +349,17 @@ impl SupervisorState {
             }
             RestartStrategy::OneForAll => {
                 let len = self.children.len();
-                // Children that were still running (and the triggering child)
-                // are part of the group and get restarted. Children that had
-                // already exited on their own (pid == None, not the trigger)
-                // are left alone so we don't re-run an exited
+                // Children that are still running (and the triggering child)
+                // are part of the group and get restarted. A child whose task
+                // already finished is left alone even though its PID is only
+                // cleared when its queued ChildExited is handled: that exit
+                // decides its restart, so we don't re-run an exited
                 // Temporary/Transient child and duplicate its side effects.
                 let to_restart: Vec<usize> = (0..len)
-                    .filter(|&i| i == index || self.children[i].pid.is_some())
+                    .filter(|&i| i == index || self.children[i].is_running())
                     .collect();
                 for i in (0..len).rev() {
-                    if i != index && self.children[i].pid.is_some() {
+                    if i != index && self.children[i].is_running() {
                         stop_child(&mut self.children[i]).await;
                     }
                 }
@@ -353,10 +370,10 @@ impl SupervisorState {
             RestartStrategy::RestForOne => {
                 let len = self.children.len();
                 let to_restart: Vec<usize> = (index..len)
-                    .filter(|&i| i == index || self.children[i].pid.is_some())
+                    .filter(|&i| i == index || self.children[i].is_running())
                     .collect();
                 for i in (index + 1..len).rev() {
-                    if self.children[i].pid.is_some() {
+                    if self.children[i].is_running() {
                         stop_child(&mut self.children[i]).await;
                     }
                 }
@@ -1767,5 +1784,122 @@ mod tests {
             finished.load(Ordering::SeqCst),
             "graceful shutdown must wait for the child to finish its work"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: a group restart does not re-run a sibling whose task has
+    // already finished while its ChildExited is still queued.
+    //
+    // The slot keeps `pid = Some` until that queued exit is handled, so a
+    // group computed from `pid.is_some()` alone included the finished sibling
+    // and started it again (a Temporary child that had exited normally ran
+    // twice). Found by the TLA+ model (specs/supervisor,
+    // NoRestartOfFinishedSibling). The sibling's own exit still decides
+    // whether it restarts.
+    // -----------------------------------------------------------------------
+    async fn finished_sibling_case(strategy: RestartStrategy, sibling_restart: RestartType) {
+        let rt = test_runtime();
+        let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+        let trigger_starts = Arc::new(AtomicU32::new(0));
+        let sibling_starts = Arc::new(AtomicU32::new(0));
+
+        let trigger_counter = Arc::clone(&trigger_starts);
+        let trigger = ChildEntry::new(
+            ChildSpec::new("trigger").shutdown(ShutdownStrategy::BrutalKill),
+            move || {
+                let counter = Arc::clone(&trigger_counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    ExitReason::Normal
+                }
+            },
+        );
+        let sibling_counter = Arc::clone(&sibling_starts);
+        let sibling = ChildEntry::new(
+            ChildSpec::new("sibling").restart(sibling_restart),
+            move || {
+                let counter = Arc::clone(&sibling_counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    ExitReason::Normal
+                }
+            },
+        );
+
+        let mut state = SupervisorState {
+            strategy,
+            max_restarts: 5,
+            max_seconds: 10,
+            children: Vec::new(),
+            restart_times: VecDeque::new(),
+        };
+        for (index, entry) in [trigger, sibling].into_iter().enumerate() {
+            let mut child = ChildState {
+                spec: entry.spec,
+                factory: entry.factory,
+                pid: None,
+                abort: None,
+                done_rx: None,
+            };
+            start_child(&rt, &mut child, index, &msg_tx).await;
+            state.children.push(child);
+        }
+
+        // The sibling finishes on its own and queues its exit. The supervisor
+        // has not handled it yet, so the slot still holds the old PID.
+        let sibling_pid = state.children[1].pid.expect("sibling started");
+        let Some(SupervisorMsg::ChildExited { index, pid, reason }) = msg_rx.recv().await else {
+            panic!("expected the sibling's ChildExited");
+        };
+        assert_eq!((index, pid), (1, sibling_pid));
+        assert_eq!(state.children[1].pid, Some(sibling_pid));
+
+        // The trigger's exit is handled first and drives the group restart.
+        let trigger_pid = state.children[0].pid.expect("trigger started");
+        let crash = ExitReason::Abnormal("crash".into());
+        assert!(
+            !state
+                .handle_child_exit(&rt, 0, trigger_pid, &crash, &msg_tx)
+                .await
+        );
+        assert_eq!(
+            trigger_starts.load(Ordering::SeqCst),
+            2,
+            "{strategy:?}: trigger restarted"
+        );
+        assert_eq!(
+            sibling_starts.load(Ordering::SeqCst),
+            1,
+            "{strategy:?}/{sibling_restart:?}: a finished sibling must not join the group restart"
+        );
+
+        // The queued exit is still current and decides the sibling's restart.
+        assert!(
+            !state
+                .handle_child_exit(&rt, index, pid, &reason, &msg_tx)
+                .await
+        );
+        let expected_starts = if sibling_restart.should_restart(&reason) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            sibling_starts.load(Ordering::SeqCst),
+            expected_starts,
+            "{strategy:?}/{sibling_restart:?}: the sibling's own exit owns its restart"
+        );
+
+        shutdown_all_children(&mut state.children).await;
+    }
+
+    #[tokio::test]
+    async fn group_restart_skips_finished_sibling_awaiting_exit_event() {
+        for strategy in [RestartStrategy::OneForAll, RestartStrategy::RestForOne] {
+            for sibling_restart in [RestartType::Temporary, RestartType::Permanent] {
+                finished_sibling_case(strategy, sibling_restart).await;
+            }
+        }
     }
 }

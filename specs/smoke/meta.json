@@ -1,0 +1,55 @@
+{
+  "name": "smoke",
+  "distinct_cap": 5000,
+  "wall_budget_ms": 250,
+  "timeout_ms": 30000,
+  "rust_sources": [
+    "crates/rebar/tests/tla_models.rs"
+  ],
+  "properties": [
+    {
+      "name": "InRange",
+      "kind": "invariant",
+      "cfg": "Smoke.cfg",
+      "rust": "harness self-test: pass path + expected invariant mapping (tla_models.rs)"
+    },
+    {
+      "name": "NeverOne",
+      "kind": "liveness",
+      "cfg": "Smoke.livefail.cfg",
+      "rust": "harness self-test: exit-13 liveness mapping (tla_models.rs)"
+    }
+  ],
+  "pass": [
+    {
+      "cfg": "Smoke.cfg",
+      "invariants": [
+        "InRange"
+      ],
+      "properties": []
+    }
+  ],
+  "failures": [
+    {
+      "cfg": "Smoke.mutant.cfg",
+      "kind": "invariant",
+      "name": "InRange",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Smoke.livefail.cfg",
+      "kind": "liveness",
+      "name": "NeverOne",
+      "origin": "harness"
+    },
+    {
+      "cfg": "Smoke.broken.cfg",
+      "kind": "setup-error",
+      "codes": [
+        150,
+        151
+      ],
+      "origin": "harness"
+    }
+  ]
+}

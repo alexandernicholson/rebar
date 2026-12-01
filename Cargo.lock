@@ -975,6 +975,7 @@ dependencies = [
  "rebar-cluster",
  "rebar-core",
  "rmpv",
+ "serde_json",
  "tokio",
  "tokio-test",
 ]

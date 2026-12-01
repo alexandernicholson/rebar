@@ -1,0 +1,165 @@
+{
+  "name": "supervisor",
+  "distinct_cap": 100000,
+  "wall_budget_ms": 1000,
+  "timeout_ms": 30000,
+  "rust_sources": [
+    "crates/rebar-core/src/supervisor/spec.rs",
+    "crates/rebar-core/src/supervisor/engine.rs"
+  ],
+  "properties": [
+    {
+      "name": "TemporaryNeverTriggered",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "RestartType::should_restart (spec.rs:20-26): Temporary never triggers a restart; sibling group restarts are allowed (handle_child_exit, engine.rs:346-379)"
+    },
+    {
+      "name": "TransientOnlyAbnormalTrigger",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "RestartType::should_restart (spec.rs:20-26): Transient triggers only on abnormal exits"
+    },
+    {
+      "name": "RestartIntensity",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "SupervisorState::check_restart_limit (engine.rs:385-407); over-limit escalates (engine.rs:335-339)"
+    },
+    {
+      "name": "GroupCorrect",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_all.cfg",
+      "rust": "handle_child_exit OneForOne/OneForAll/RestForOne group computed at handling time from ChildState::is_running (engine.rs:81-91, 342-379)"
+    },
+    {
+      "name": "StaleEventsIgnored",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_all.cfg",
+      "rust": "handle_child_exit PID guard drops a stale ChildExited (engine.rs:322-325)"
+    },
+    {
+      "name": "ShutdownDescending",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "shutdown_all_children stops in descending index order (engine.rs:508-514)"
+    },
+    {
+      "name": "TerminalStopsAll",
+      "kind": "invariant",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "escalation and shutdown stop every registered child (engine.rs:335-339, 508-514)"
+    },
+    {
+      "name": "NoRestartOfFinishedSibling",
+      "kind": "invariant",
+      "cfg": "Supervisor.finished_sibling.cfg",
+      "rust": "group restart excludes a child whose task finished while its ChildExited is queued: ChildState::is_running (engine.rs:81-91, 346-379); regression test engine.rs tests::group_restart_skips_finished_sibling_awaiting_exit_event"
+    },
+    {
+      "name": "PermanentEventuallyRunning",
+      "kind": "liveness",
+      "cfg": "Supervisor.one_for_one.cfg",
+      "rust": "handle_child_exit restarts a Permanent child or escalates (engine.rs:314-382)"
+    }
+  ],
+  "pass": [
+    {
+      "cfg": "Supervisor.one_for_one.cfg",
+      "invariants": [
+        "TemporaryNeverTriggered",
+        "TransientOnlyAbnormalTrigger",
+        "RestartIntensity",
+        "GroupCorrect",
+        "StaleEventsIgnored",
+        "ShutdownDescending",
+        "TerminalStopsAll",
+        "NoRestartOfFinishedSibling"
+      ],
+      "properties": ["PermanentEventuallyRunning"]
+    },
+    {
+      "cfg": "Supervisor.one_for_all.cfg",
+      "invariants": [
+        "TemporaryNeverTriggered",
+        "TransientOnlyAbnormalTrigger",
+        "RestartIntensity",
+        "GroupCorrect",
+        "StaleEventsIgnored",
+        "ShutdownDescending",
+        "TerminalStopsAll",
+        "NoRestartOfFinishedSibling"
+      ],
+      "properties": ["PermanentEventuallyRunning"]
+    },
+    {
+      "cfg": "Supervisor.rest_for_one.cfg",
+      "invariants": [
+        "TemporaryNeverTriggered",
+        "TransientOnlyAbnormalTrigger",
+        "RestartIntensity",
+        "GroupCorrect",
+        "StaleEventsIgnored",
+        "ShutdownDescending",
+        "TerminalStopsAll",
+        "NoRestartOfFinishedSibling"
+      ],
+      "properties": ["PermanentEventuallyRunning"]
+    },
+    {
+      "cfg": "Supervisor.finished_sibling.cfg",
+      "invariants": ["NoRestartOfFinishedSibling"],
+      "properties": []
+    }
+  ],
+  "failures": [
+    {
+      "cfg": "Supervisor.restart_temporary.cfg",
+      "kind": "invariant",
+      "name": "TemporaryNeverTriggered",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.restart_normal.cfg",
+      "kind": "invariant",
+      "name": "TransientOnlyAbnormalTrigger",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.ignore_limit.cfg",
+      "kind": "invariant",
+      "name": "RestartIntensity",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.wrong_group.cfg",
+      "kind": "invariant",
+      "name": "GroupCorrect",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.accept_stale.cfg",
+      "kind": "invariant",
+      "name": "StaleEventsIgnored",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.ignore_shutdown_order.cfg",
+      "kind": "invariant",
+      "name": "ShutdownDescending",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.leave_running_on_escalate.cfg",
+      "kind": "invariant",
+      "name": "TerminalStopsAll",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Supervisor.never_restart_permanent.cfg",
+      "kind": "liveness",
+      "name": "PermanentEventuallyRunning",
+      "origin": "mutation"
+    }
+  ]
+}

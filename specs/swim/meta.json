@@ -1,0 +1,164 @@
+{
+  "name": "swim",
+  "distinct_cap": 300000,
+  "wall_budget_ms": 1500,
+  "timeout_ms": 30000,
+  "rust_sources": [
+    "crates/rebar-cluster/src/swim/member.rs",
+    "crates/rebar-cluster/src/swim/detector.rs",
+    "crates/rebar-cluster/src/swim/service.rs"
+  ],
+  "properties": [
+    {
+      "name": "NoSelfDeath",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "MembershipList::apply_update only refutes updates about self; refute_about_self keeps the self entry Alive at self_incarnation (member.rs:158-180, 192-202)"
+    },
+    {
+      "name": "AliveStrictlyFresher",
+      "kind": "invariant",
+      "cfg": "Swim.alive.cfg",
+      "rust": "Member::alive applies only at a strictly higher incarnation (member.rs:49-59)"
+    },
+    {
+      "name": "DeadSameIncSticks",
+      "kind": "invariant",
+      "cfg": "Swim.alive.cfg",
+      "rust": "Member::dead is terminal, Member::suspect cannot revive Dead, only a strictly higher Member::alive does (member.rs:36-77)"
+    },
+    {
+      "name": "IncarnationMonotone",
+      "kind": "invariant",
+      "cfg": "Swim.alive.cfg",
+      "rust": "Member::{suspect, alive, dead} apply only at an incarnation >= the current one (member.rs:36-77)"
+    },
+    {
+      "name": "SelfIncMonotone",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "refute_about_self bumps self_incarnation to max(self + 1, rumour + 1) (member.rs:166-169)"
+    },
+    {
+      "name": "RefuteDominates",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "refute_about_self emits a refuting Alive strictly above the rumour (member.rs:158-180)"
+    },
+    {
+      "name": "SuspectThreshold",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "FailureDetector::record_nack suspects only after 1 + indirect_probe_count failed probes (detector.rs:86-105)"
+    },
+    {
+      "name": "NoStaleTimeoutDeath",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "SwimService::absorb_gossip drops superseded suspicion via FailureDetector::clear_suspicion, and check_suspect_timeouts kills only a still-Suspect member (service.rs:444-475, detector.rs:75-78, 109-144); regression crates/rebar-cluster/tests/swim_stale_timer.rs"
+    },
+    {
+      "name": "NoStaleRefutation",
+      "kind": "invariant",
+      "cfg": "Swim.cfg",
+      "rust": "refute_about_self returns None for a rumour below self_incarnation (member.rs:161-165)"
+    }
+  ],
+  "pass": [
+    {
+      "cfg": "Swim.cfg",
+      "invariants": [
+        "NoSelfDeath",
+        "AliveStrictlyFresher",
+        "DeadSameIncSticks",
+        "IncarnationMonotone",
+        "SelfIncMonotone",
+        "RefuteDominates",
+        "SuspectThreshold",
+        "NoStaleTimeoutDeath",
+        "NoStaleRefutation"
+      ],
+      "properties": []
+    },
+    {
+      "cfg": "Swim.alive.cfg",
+      "invariants": [
+        "NoSelfDeath",
+        "AliveStrictlyFresher",
+        "DeadSameIncSticks",
+        "IncarnationMonotone",
+        "SelfIncMonotone",
+        "RefuteDominates",
+        "SuspectThreshold",
+        "NoStaleTimeoutDeath",
+        "NoStaleRefutation"
+      ],
+      "properties": []
+    },
+    {
+      "cfg": "Swim.boundary.cfg",
+      "invariants": [
+        "NoSelfDeath",
+        "AliveStrictlyFresher",
+        "DeadSameIncSticks",
+        "IncarnationMonotone",
+        "SelfIncMonotone",
+        "RefuteDominates",
+        "SuspectThreshold",
+        "NoStaleTimeoutDeath",
+        "NoStaleRefutation"
+      ],
+      "properties": []
+    }
+  ],
+  "failures": [
+    {
+      "cfg": "Swim.alive_not_strict.cfg",
+      "kind": "invariant",
+      "name": "AliveStrictlyFresher",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.dead_revive.cfg",
+      "kind": "invariant",
+      "name": "DeadSameIncSticks",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.alive_keeps_timer.cfg",
+      "kind": "invariant",
+      "name": "NoStaleTimeoutDeath",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.suspect_early.cfg",
+      "kind": "invariant",
+      "name": "SuspectThreshold",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.refute_equal.cfg",
+      "kind": "invariant",
+      "name": "RefuteDominates",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.refute_stale.cfg",
+      "kind": "invariant",
+      "name": "NoStaleRefutation",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.accept_lower_inc.cfg",
+      "kind": "invariant",
+      "name": "IncarnationMonotone",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Swim.self_dead.cfg",
+      "kind": "invariant",
+      "name": "NoSelfDeath",
+      "origin": "mutation"
+    }
+  ]
+}

@@ -276,6 +276,7 @@ See [Benchmarks](docs/benchmarks.md) for full methodology and results.
 
 ### Architecture & Internals
 - [Architecture Overview](docs/architecture.md) — crate structure, process model, message flow
+- [Formal Verification](docs/internals/formal-verification.md) — TLA+ models, checker gate, and known limitations
 - [Supervisor Engine](docs/internals/supervisor-engine.md)
 - [Wire Protocol](docs/internals/wire-protocol.md)
 - [SWIM Protocol](docs/internals/swim-protocol.md)

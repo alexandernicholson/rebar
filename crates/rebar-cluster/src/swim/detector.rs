@@ -55,8 +55,7 @@ impl FailureDetector {
     /// `MembershipList::refute_about_self`). The local prober simply stops
     /// suspecting; the authoritative recovery comes from that gossiped Alive.
     pub fn record_ack(&mut self, members: &mut MembershipList, node_id: u64) {
-        self.failed_probes.remove(&node_id);
-        self.suspect_timers.remove(&node_id);
+        self.clear_suspicion(node_id);
         // If we had locally suspected the node (and no fresher gossip has
         // arrived), optimistically restore it to Alive at its current
         // incarnation without inventing a new one.
@@ -65,6 +64,17 @@ impl FailureDetector {
         {
             member.state = NodeState::Alive;
         }
+    }
+
+    /// Drop local suspicion of `node_id` (failed-probe count and suspect
+    /// timer) without touching its membership entry.
+    ///
+    /// Call when an accepted gossip update supersedes the suspicion (a
+    /// fresher incarnation, or a move to Alive/Dead), so the stale timer
+    /// cannot later declare the member Dead.
+    pub fn clear_suspicion(&mut self, node_id: u64) {
+        self.failed_probes.remove(&node_id);
+        self.suspect_timers.remove(&node_id);
     }
 
     /// A probe to a node failed (direct or indirect).
@@ -114,11 +124,17 @@ impl FailureDetector {
             .collect();
 
         for node_id in expired {
-            self.suspect_timers.remove(&node_id);
-            self.failed_probes.remove(&node_id);
-            // Declare dead at the incarnation we suspected, respecting
-            // incarnation rules so a refuting higher-incarnation Alive wins.
-            let incarnation = members.get(node_id).map_or(0, |m| m.incarnation);
+            self.clear_suspicion(node_id);
+            // Only a member that is still Suspect times out, at the
+            // incarnation it was suspected at. A timer that outlived its
+            // suspicion is stale: fresher gossip already moved the member on.
+            let Some(incarnation) = members
+                .get(node_id)
+                .filter(|m| m.state == NodeState::Suspect)
+                .map(|m| m.incarnation)
+            else {
+                continue;
+            };
             members.mark_dead(node_id, incarnation);
             self.dead_timers.insert(node_id, now);
             newly_dead.push(node_id);
@@ -285,7 +301,7 @@ mod tests {
         // Check before timeout -- still suspect
         let t1 = t0 + Duration::from_secs(3);
         let dead = detector.check_suspect_timeouts(&mut members, &config, t1);
-        assert!(dead.is_empty());
+        assert_eq!(dead, [] as [u64; 0]);
         assert_eq!(members.get(1).unwrap().state, NodeState::Suspect);
 
         // Check after timeout -- now dead
@@ -399,7 +415,7 @@ mod tests {
         // Before removal delay: node still in list
         let t2 = t1 + Duration::from_secs(5);
         let removed = detector.remove_expired_dead(&mut members, &config, t2);
-        assert!(removed.is_empty());
+        assert_eq!(removed, [] as [u64; 0]);
         assert!(members.get(1).is_some());
 
         // After removal delay: node removed

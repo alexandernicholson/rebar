@@ -1,0 +1,178 @@
+{
+  "name": "registry",
+  "distinct_cap": 100000,
+  "wall_budget_ms": 1000,
+  "timeout_ms": 30000,
+  "rust_sources": [
+    "crates/rebar-cluster/src/registry/orset.rs",
+    "crates/rebar-cluster/tests/registry_lww.rs"
+  ],
+  "properties": [
+    {
+      "name": "NoLiveRetainedTombstoneTag",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "Registry::merge_delta Add rejects retained tombstones (orset.rs:305-310); Remove tombstones then reap_tag (:339-344, :117-134). Conditional: cap-evicted tombstones are not covered (see NoResurrectionEver)"
+    },
+    {
+      "name": "RemoveReapsByTag",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "Registry::merge_delta Remove reaps by tag via reap_tag whatever name it carries (orset.rs:339-344, :117-134)"
+    },
+    {
+      "name": "TombstoneBound",
+      "kind": "invariant",
+      "cfg": "Registry.capbound.cfg",
+      "rust": "Registry::tombstone + enforce_tombstone_cap evict the oldest generation above max_tombstones (orset.rs:93-114, :136-149)"
+    },
+    {
+      "name": "NoDuplicateTags",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "Registry::merge_delta idempotent Add (orset.rs:318-321); register issues UUID v4 tags (:181)"
+    },
+    {
+      "name": "NoTsTie",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "caller precondition: strictly increasing per-node timestamps for Registry::register (orset.rs:181); lookup max_by (:202) and lww_cmp (:350-354) do not break a full (timestamp, node_id) tie; characterized by tests/registry_lww.rs"
+    },
+    {
+      "name": "ConflictWinnerIsLww",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "Registry::merge_delta NameConflict winner/loser via lww_cmp (orset.rs:312-337, :350-354)"
+    },
+    {
+      "name": "ConflictWinnerIsLookupWinner",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "NameConflict.winner is the registration lookup resolves to (orset.rs:24-35, :322-337, :202); holds only under NoTsTie (tests/registry_lww.rs)"
+    },
+    {
+      "name": "ConflictRecorded",
+      "kind": "invariant",
+      "cfg": "Registry.safety.cfg",
+      "rust": "Registry::merge_delta records a NameConflict when an accepted Add brings a PID not yet live under the name (its rule: the prior lookup winner has another tag and PID, orset.rs:312-337); register records none (:181)"
+    },
+    {
+      "name": "NoResurrectionEver",
+      "kind": "invariant",
+      "cfg": "Registry.cap.cfg",
+      "rust": "known limitation, expected violation: enforce_tombstone_cap eviction (orset.rs:136-149) lets a delayed Add re-add a removed tag (:305-310); no CRDT change in v1"
+    },
+    {
+      "name": "ConvergesWhenQuiescent",
+      "kind": "liveness",
+      "cfg": "Registry.converge.cfg",
+      "rust": "Registry::generate_deltas full sync + merge_delta (orset.rs:369-387, :303-344): replicas converge on entries and tombstones after quiescence"
+    }
+  ],
+  "pass": [
+    {
+      "cfg": "Registry.safety.cfg",
+      "invariants": [
+        "NoLiveRetainedTombstoneTag",
+        "RemoveReapsByTag",
+        "TombstoneBound",
+        "NoDuplicateTags",
+        "NoTsTie",
+        "ConflictWinnerIsLww",
+        "ConflictWinnerIsLookupWinner",
+        "ConflictRecorded"
+      ],
+      "properties": []
+    },
+    {
+      "cfg": "Registry.capbound.cfg",
+      "invariants": [
+        "TombstoneBound",
+        "NoLiveRetainedTombstoneTag",
+        "NoDuplicateTags",
+        "NoTsTie"
+      ],
+      "properties": []
+    },
+    {
+      "cfg": "Registry.converge.cfg",
+      "invariants": [
+        "TombstoneBound",
+        "NoLiveRetainedTombstoneTag",
+        "NoDuplicateTags",
+        "NoTsTie"
+      ],
+      "properties": [
+        "ConvergesWhenQuiescent"
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "cfg": "Registry.cap.cfg",
+      "kind": "invariant",
+      "name": "NoResurrectionEver",
+      "origin": "model-probe"
+    },
+    {
+      "cfg": "Registry.tie.cfg",
+      "kind": "invariant",
+      "name": "NoTsTie",
+      "origin": "assumption"
+    },
+    {
+      "cfg": "Registry.tie_conflict.cfg",
+      "kind": "invariant",
+      "name": "ConflictWinnerIsLookupWinner",
+      "origin": "assumption"
+    },
+    {
+      "cfg": "Registry.remove_by_name.cfg",
+      "kind": "invariant",
+      "name": "NoLiveRetainedTombstoneTag",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.remove_by_name_reap.cfg",
+      "kind": "invariant",
+      "name": "RemoveReapsByTag",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.ignore_cap.cfg",
+      "kind": "invariant",
+      "name": "TombstoneBound",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.ignore_tombstone.cfg",
+      "kind": "invariant",
+      "name": "NoLiveRetainedTombstoneTag",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.allow_duplicate.cfg",
+      "kind": "invariant",
+      "name": "NoDuplicateTags",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.bad_conflict_winner.cfg",
+      "kind": "invariant",
+      "name": "ConflictWinnerIsLww",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.skip_conflict.cfg",
+      "kind": "invariant",
+      "name": "ConflictRecorded",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Registry.no_converge.cfg",
+      "kind": "liveness",
+      "name": "ConvergesWhenQuiescent",
+      "origin": "mutation"
+    }
+  ]
+}

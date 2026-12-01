@@ -1,0 +1,5 @@
+[alias]
+# Fail-closed TLA+ gate (requires everystate 0.4.5); see
+# docs/internals/formal-verification.md. scripts/verify-tla.sh additionally
+# clears the REBAR_TLA_ALLOW_* escape hatches.
+tla = "test -p rebar --test tla_models -- --ignored --nocapture"

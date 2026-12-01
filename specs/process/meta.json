@@ -1,0 +1,120 @@
+{
+  "name": "process",
+  "distinct_cap": 100000,
+  "wall_budget_ms": 1000,
+  "timeout_ms": 30000,
+  "rust_sources": [
+    "crates/rebar-core/src/process/table.rs",
+    "crates/rebar-core/src/runtime.rs"
+  ],
+  "properties": [
+    {
+      "name": "PidMonotone",
+      "kind": "invariant",
+      "cfg": "Process.cfg",
+      "rust": "ProcessTable::allocate_pid (table.rs:119-122): AtomicU64 fetch_add hands out strictly increasing local ids, never reused"
+    },
+    {
+      "name": "NameNeverDeadAtQuiescence",
+      "kind": "invariant",
+      "cfg": "Process.cfg",
+      "rust": "ProcessTable::register_inner re-check and rollback (table.rs:250-257) with cleanup_process name removal (table.rs:382-386); exempt: an in-flight registration and the exit window before cleanup's names step"
+    },
+    {
+      "name": "DownExactlyOnce",
+      "kind": "invariant",
+      "cfg": "Process.cfg",
+      "rust": "monitor_index.remove is the single-firing arbiter for cleanup_process (table.rs:396) and the monitor re-checks (table.rs:309, 312)"
+    },
+    {
+      "name": "NoDownAfterDemonitor",
+      "kind": "invariant",
+      "cfg": "Process.cfg",
+      "rust": "ProcessTable::demonitor removes the monitor_index entry (table.rs:339-349), so the cleanup gate (table.rs:396) and the monitor re-checks (table.rs:309-316) never fire for it"
+    },
+    {
+      "name": "MonitorsCleanedOnExit",
+      "kind": "invariant",
+      "cfg": "Process.cfg",
+      "rust": "cleanup_process target snapshot and watcher-ref drop (table.rs:389-414) with ProcessTable::monitor's watcher check and watcher/target re-checks (table.rs:288-290, 309-316; unlink_monitor 322-333); Process.external_watcher.cfg covers Runtime::monitor(watcher, target) (runtime.rs:305-307) with a watcher that exits mid-call; regression test monitor_from_dead_watcher_leaves_no_entries (table.rs:486-499)"
+    },
+    {
+      "name": "MonitorEventuallyDown",
+      "kind": "liveness",
+      "cfg": "Process.cfg",
+      "rust": "CleanupGuard runs cleanup_process on every exit (runtime.rs:219-244); index-gated DOWN fan-out (table.rs:389-403) and noproc paths (table.rs:291-294, 311-316) send via send_down (table.rs:351-354)"
+    }
+  ],
+  "pass": [
+    {
+      "cfg": "Process.cfg",
+      "invariants": [
+        "PidMonotone",
+        "NameNeverDeadAtQuiescence",
+        "DownExactlyOnce",
+        "NoDownAfterDemonitor",
+        "MonitorsCleanedOnExit"
+      ],
+      "properties": [
+        "MonitorEventuallyDown"
+      ]
+    },
+    {
+      "cfg": "Process.external_watcher.cfg",
+      "invariants": [
+        "PidMonotone",
+        "NameNeverDeadAtQuiescence",
+        "DownExactlyOnce",
+        "NoDownAfterDemonitor",
+        "MonitorsCleanedOnExit"
+      ],
+      "properties": [
+        "MonitorEventuallyDown"
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "cfg": "Process.skip_recheck.cfg",
+      "kind": "invariant",
+      "name": "NameNeverDeadAtQuiescence",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.duplicate_down.cfg",
+      "kind": "invariant",
+      "name": "DownExactlyOnce",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.demonitor_ignored.cfg",
+      "kind": "invariant",
+      "name": "NoDownAfterDemonitor",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.skip_watcher_cleanup.cfg",
+      "kind": "invariant",
+      "name": "MonitorsCleanedOnExit",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.skip_watcher_recheck.cfg",
+      "kind": "invariant",
+      "name": "MonitorsCleanedOnExit",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.pid_reuse.cfg",
+      "kind": "invariant",
+      "name": "PidMonotone",
+      "origin": "mutation"
+    },
+    {
+      "cfg": "Process.no_down.cfg",
+      "kind": "liveness",
+      "name": "MonitorEventuallyDown",
+      "origin": "mutation"
+    }
+  ]
+}

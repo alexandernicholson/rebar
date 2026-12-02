@@ -121,7 +121,7 @@ impl PgScope {
     pub fn get_members(&self, group: &str) -> Vec<ProcessId> {
         self.groups
             .get(group)
-            .map_or_default(|entry| entry.value().clone())
+            .map_or_else(Vec::new, |entry| entry.value().clone())
     }
 
     /// Get members of a group on a specific node.
@@ -129,7 +129,7 @@ impl PgScope {
     /// Equivalent to Erlang's `pg:get_local_members/2`.
     #[must_use]
     pub fn get_local_members(&self, group: &str, node_id: u64) -> Vec<ProcessId> {
-        self.groups.get(group).map_or_default(|entry| {
+        self.groups.get(group).map_or_else(Vec::new, |entry| {
             entry
                 .value()
                 .iter()
